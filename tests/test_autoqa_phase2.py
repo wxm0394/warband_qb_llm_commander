@@ -86,6 +86,13 @@ def _load_autotest_plugin():
         "call_script",
         "finish_mission",
         "mission_cam_set_mode",
+        "mission_cam_set_position",
+        "init_position",
+        "position_set_x",
+        "position_set_y",
+        "position_set_z",
+        "position_rotate_z",
+        "set_jump_mission",
         "mtef_visitor_source",
         "aif_start_alarmed",
         "ti_before_mission_start",
@@ -176,6 +183,7 @@ def test_autotest_harness_plugin_injection_and_register_protection() -> None:
     assert [n for n, _ in plugin.scripts] == [
         "autoqa_send_heartbeat",
         "autoqa_pull_next_command",
+        "autoqa_set_studio_camera",
         "autoqa_execute_command",
     ]
 
@@ -199,7 +207,7 @@ def test_autotest_harness_plugin_injection_and_register_protection() -> None:
 
     # lead_charge received 2 watchdog triggers; mt_autotest_studio kept its 1 original trigger
     assert len(glob["mission_templates"][0][5]) == 2
-    assert len(glob["mission_templates"][1][5]) == 1
+    assert len(glob["mission_templates"][1][5]) == 2
 
 
 # ---------------------------------------------------------------------------

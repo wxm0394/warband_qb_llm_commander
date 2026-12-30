@@ -1,9 +1,9 @@
-"""Compilable Python 3 W.R.E.C.K. AutoQA 365-day stress-test harness plugin.
+"""Compilable Python 3 W.R.E.C.K. AutoQA 365-day stress-test & 4-view studio harness plugin.
 
 Drop this file alongside `module_info.py` (or in W.R.E.C.K.'s `system/` directory)
 and add `import plugin_autotest_harness` at the bottom of `module_info.py`.
 
-Protocol (Blueprint Section 4.1):
+Protocol (Blueprint Section 4.1 & 6.2):
 - Telemetry uplink via `send_message_to_url` (opcode 380, pure ASCII query params).
 - Downlink pipe-delimited integers into `reg0..reg5`:
     `MAGIC_HEADER|CMD_ID|HAS_MORE_FLAG|arg0|arg1|arg2`
@@ -15,6 +15,8 @@ Protocol (Blueprint Section 4.1):
   `call_script` so mod logic never clobbers incoming IPC fields.
 - Queue drain: whenever `HAS_MORE_FLAG (reg98) == 1`, immediately issues `GET /pull`
   via `send_message_to_url` after executing the current command.
+- 4-view asset studio (`mt_autotest_studio`): orbits camera around Front (0), Side (1),
+  Back (2), and CloseUp (3) on a clean flat studio scene for high-precision VLM inspection.
 """
 
 from compiler import *  # noqa: F401, F403
@@ -39,17 +41,20 @@ AUTOQA_CMD_START_BATTLE = 30        # arg0=scene_id, arg1=enemy_troop_id
 AUTOQA_CMD_START_DIALOG = 40        # arg0=troop_id
 AUTOQA_CMD_PREPARE_QUICKSAVE = 50   # stop resting, ensure idle overworld, report ready_save=1
 AUTOQA_CMD_FINISH_MISSION = 60      # force-exit current mission via finish_mission (opcode 1907)
+AUTOQA_CMD_STUDIO_CAPTURE = 70      # arg0=view_index (0=front, 1=side, 2=back, 3=closeup)
+AUTOQA_CMD_ENTER_STUDIO = 71        # arg0=studio_scene_id, arg1=subject_troop_id
 
 # Harness state codes reported in telemetry
 AUTOQA_STATE_OVERWORLD = 1
 AUTOQA_STATE_MISSION = 2
 AUTOQA_STATE_READY_SAVE = 3
+AUTOQA_STATE_STUDIO = 4
 
 # ---------------------------------------------------------------------------
 # Top-level entities (must be declared at module level for W.R.E.C.K. IDs)
 # ---------------------------------------------------------------------------
 scripts = [
-    # Send overworld/mission telemetry heartbeat to local AutoQA HTTP controller.
+    # Send overworld/mission/studio telemetry heartbeat to local AutoQA HTTP controller.
     # Uses reg48..reg56 + s62 (within Native {reg0..63} string formatter bounds).
     (
         "autoqa_send_heartbeat",
@@ -99,6 +104,44 @@ scripts = [
             (send_message_to_url, s62, 0),
         ],
     ),
+    # Position studio camera around origin for Front(0), Side(1), Back(2), CloseUp(3)
+    (
+        "autoqa_set_studio_camera",
+        [
+            (store_script_param, ":view_idx", 1),
+            (set_fixed_point_multiplier, 100),
+            (mission_cam_set_mode, 1),
+            (init_position, pos96),
+            (try_begin),
+                (eq, ":view_idx", 0),
+                # Front view: 3.5m in front, eye height 1.5m
+                (position_set_x, pos96, 0),
+                (position_set_y, pos96, 350),
+                (position_set_z, pos96, 150),
+                (position_rotate_z, pos96, 180),
+            (else_try),
+                (eq, ":view_idx", 1),
+                # Side view: 3.5m to the right
+                (position_set_x, pos96, 350),
+                (position_set_y, pos96, 0),
+                (position_set_z, pos96, 150),
+                (position_rotate_z, pos96, 90),
+            (else_try),
+                (eq, ":view_idx", 2),
+                # Back view: 3.5m behind
+                (position_set_x, pos96, 0),
+                (position_set_y, pos96, -350),
+                (position_set_z, pos96, 150),
+            (else_try),
+                # CloseUp view (view_idx == 3): 1.6m in front, helmet/chest height 1.65m
+                (position_set_x, pos96, 0),
+                (position_set_y, pos96, 160),
+                (position_set_z, pos96, 165),
+                (position_rotate_z, pos96, 180),
+            (try_end),
+            (mission_cam_set_position, pos96),
+        ],
+    ),
     # Execute a single command from protected high registers reg96..reg101
     (
         "autoqa_execute_command",
@@ -111,7 +154,6 @@ scripts = [
             (assign, ":arg2", reg101),
             (try_begin),
                 (eq, ":cmd_id", AUTOQA_CMD_REST_HOURS),
-                # Non-attackable high-speed 365-day world simulation (triggers & simple_triggers run normally)
                 (val_max, ":arg0", 1),
                 (val_max, ":arg1", 1),
                 (rest_for_hours, ":arg0", ":arg1", ":arg2"),
@@ -136,13 +178,28 @@ scripts = [
                 (start_map_conversation, ":arg0"),
             (else_try),
                 (eq, ":cmd_id", AUTOQA_CMD_PREPARE_QUICKSAVE),
-                # Cancel any active rest, stay idle on overworld, notify orchestrator for xdotool F12
                 (rest_for_hours, 0, 1, 0),
                 (assign, "$g_autoqa_ready_quicksave", 1),
                 (call_script, "script_autoqa_send_heartbeat", AUTOQA_STATE_READY_SAVE, 1),
             (else_try),
                 (eq, ":cmd_id", AUTOQA_CMD_FINISH_MISSION),
                 (finish_mission, 0),
+            (else_try),
+                (eq, ":cmd_id", AUTOQA_CMD_STUDIO_CAPTURE),
+                (call_script, "script_autoqa_set_studio_camera", ":arg0"),
+                (call_script, "script_autoqa_send_heartbeat", AUTOQA_STATE_STUDIO, 0),
+            (else_try),
+                (eq, ":cmd_id", AUTOQA_CMD_ENTER_STUDIO),
+                (gt, ":arg0", 0),
+                (set_jump_mission, "mt_autotest_studio"),
+                (try_begin),
+                    (gt, ":arg1", 0),
+                    (set_visitor, 0, ":arg1"),
+                (else_try),
+                    (set_visitor, 0, "trp_player"),
+                (try_end),
+                (jump_to_scene, ":arg0", 0),
+                (change_screen_mission),
             (try_end),
             # Queue drain: immediately pull next command if HAS_MORE_FLAG == 1
             (try_begin),
@@ -163,7 +220,7 @@ simple_triggers = [
     ),
 ]
 
-# Placeholder studio mission template (populated in Phase 3 for 4-view asset capture)
+# Clean 4-view asset studio mission template (Section 6.2)
 mission_templates = [
     (
         "mt_autotest_studio",
@@ -180,7 +237,18 @@ mission_templates = [
                 0,
                 [],
                 [
-                    (mission_cam_set_mode, 1),
+                    (call_script, "script_autoqa_set_studio_camera", 0),
+                ],
+            ),
+            (
+                1.0,
+                0,
+                0,
+                [
+                    (eq, "$g_autoqa_enabled", 1),
+                ],
+                [
+                    (call_script, "script_autoqa_send_heartbeat", AUTOQA_STATE_STUDIO, 0),
                 ],
             ),
         ],
@@ -196,11 +264,9 @@ def _build_autoqa_url_prefix(existing_body):
         (store_script_param, ":autoqa_num_ints", 1),
         (store_script_param, ":autoqa_num_strs", 2),
         (try_begin),
-            # Magic header + exact field count + zero strings filters out {!} ERROR!!! and other plugins
             (ge, ":autoqa_num_ints", AUTOQA_PROTOCOL_FIELD_COUNT),
             (eq, ":autoqa_num_strs", 0),
             (eq, reg0, AUTOQA_MAGIC_HEADER),
-            # Snapshot reg0..reg5 -> reg96..reg101 before any call_script
             (assign, reg96, reg0),
             (assign, reg97, reg1),
             (assign, reg98, reg2),

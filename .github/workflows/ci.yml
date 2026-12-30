@@ -34,4 +34,5 @@ jobs:
       - name: Syntax-check container and storage shell scripts
         run: |
           bash -n docker/warband-32bit/entrypoint.sh
+          bash -n docker/warband-gpu-egl/entrypoint.sh
           bash -n scripts/setup_casefold_storage.sh

@@ -33,6 +33,8 @@ class AutoQACmd(IntEnum):
     START_DIALOG = 40
     PREPARE_QUICKSAVE = 50
     FINISH_MISSION = 60
+    STUDIO_CAPTURE = 70
+    ENTER_STUDIO = 71
 
 
 class AutoQACommand(BaseModel):
