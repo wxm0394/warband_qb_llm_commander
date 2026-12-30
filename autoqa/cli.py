@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .config_gen import SilentLaunchConfig, write_silent_launch_files
 from .sourcemap import build_sourcemap, load_opcode_table, resolve_rgl_log
+from .patch_verifier import SixGatePatchVerifier
 from .static_audit import run_static_audit
 
 
@@ -43,6 +44,10 @@ def main(argv: list[str] | None = None) -> int:
     p_aud.add_argument("--openbrf-dump", type=Path, default=None)
     p_aud.add_argument("--openbrf-bin", type=Path, default=None)
     p_aud.add_argument("--out", type=Path, default=None)
+
+    # verify-patch (Stage 4 Gates 1 & 2 CLI check on a unified git diff)
+    p_vp = sub.add_parser("verify-patch", help="Run Stage 4 Gate 1 & Gate 2 anti-tamper checks on a git diff.")
+    p_vp.add_argument("--diff", type=Path, required=True)
 
     args = parser.parse_args(argv)
 
@@ -84,6 +89,12 @@ def main(argv: list[str] | None = None) -> int:
             args.out.write_text(text + "\n", encoding="utf-8")
         print(text)
         return 0 if report.passed else 1
+
+    if args.cmd == "verify-patch":
+        diff_text = args.diff.read_text(encoding="utf-8", errors="replace")
+        summary = SixGatePatchVerifier().verify(diff_text=diff_text)
+        print(json.dumps(summary.to_dict(), indent=2, ensure_ascii=False))
+        return 0 if summary.verdict == "APPROVED_FOR_PR" else 1
 
     return 2
 
