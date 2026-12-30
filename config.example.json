@@ -1,0 +1,11 @@
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "llm_base_url": "https://api.openai.com/v1",
+  "llm_api_key": "",
+  "llm_model": "gpt-4o-mini",
+  "llm_timeout_s": 4.0,
+  "llm_temperature": 0.2,
+  "enable_llm": true,
+  "default_format": "pipe"
+}
