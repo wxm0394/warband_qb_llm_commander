@@ -1,30 +1,20 @@
 # warband_qb_llm_commander
 
-Zero-WSE2, Native Linux *Mount & Blade: Warband* (1.171/1.174) Quick Battle LLM opponent commander driven over a local HTTP proxy (`127.0.0.1:8080`).
+Zero-WSE2, Pure Native Linux *Mount & Blade: Warband* (1.171/1.174) Quick Battle LLM opponent commander and **Stage 1 Headless AutoQA Pre-Flight Gate** (`docker/warband-32bit/` + `autoqa/`).
 
 ## Architecture
 
-1. **Warband Native Module System (`module_system/`)**
-   - Uses only built-in Native operations: `send_message_to_url(..., 0)`, `script_game_receive_url_response`, `team_give_order`, and `team_set_order_position`.
-   - Suppresses native `battle_tactic_apply` in Quick Battle triggers so the LLM commander owns AI division orders.
+1. **Warband Native Module System & W.R.E.C.K. Plugin (`module_system/`)**
+   - `plugin_llm_commander.py`: single-file compilable Python 3 W.R.E.C.K. plugin (`preprocess_entities(glob)`) using only Native 1.171/1.174 opcodes (`send_message_to_url`, `game_receive_url_response`, `team_give_order`, `team_set_order_position`), with full `try_for_agents` telemetry, `set_fixed_point_multiplier(100)` + `position_set_z_to_ground_level`, and `reg0..reg14 -> reg96..reg110` high-register protection.
    - `LLM_ENABLE_WSE2_HOOKS = 0` by default for pure Linux Native compatibility while remaining WSE2-safe.
 2. **Local FastAPI Gateway (`gateway/`)**
-   - Runs on `127.0.0.1:8080` and reads API keys from `config.json` or environment variables (avoiding Warband's `create_text_box_overlay` clipboard-paste limitations).
-   - `GET /health` — liveness and scheduler status.
-   - `GET /config` — active configuration with masked API key.
-   - `GET /wb/tick` — non-blocking `latest-wins` endpoint returning cached/fallback orders immediately while dispatching async LLM calls in the background and discarding stale `seq` responses.
-3. **15-Field Wire Protocol (`reg0..reg14`)**
-   - Default single-line `|`-delimited integer response:
-     `version|seq|src|d0_cmd|d0_x|d0_y|d1_cmd|d1_x|d1_y|d2_cmd|d2_x|d2_y|d3_cmd|d3_x|d3_y`
-   - `src`: `0` = `FALLBACK`, `1` = `LLM_LIVE`, `2` = `LLM_CACHED`.
-   - Divisions: `d0` Line Infantry, `d1` Cavalry, `d2` Skirmishers, `d3` Artillery.
-   - Debug formats: `fmt=csv` and `fmt=json`.
-4. **Deterministic 1815 Fallback Commander**
-   - Automatically takes over when the LLM is disabled, unconfigured, timed out, or returns invalid JSON:
-     - `FORM_SQUARE` for line infantry against nearby cavalry (`enemy_cav_dist <= 35`).
-     - `VOLLEY_LINE` inside effective musket range (`enemy_inf_dist <= 120`).
-     - Skirmisher screen ahead of the line.
-     - Artillery held in the rear with firing line coordinates.
+   - Runs on `127.0.0.1:8080` and reads API keys from `config.json` or environment variables.
+   - `GET /health`, masked `GET /config`, and non-blocking `latest-wins` `GET /wb/tick` returning 15-field `|`-delimited integers (`reg0..reg14`) with a deterministic 1815 fallback commander.
+3. **Stage 1 Pure Native Linux 32-bit Headless Baseline & Static Pre-Flight (`docker/warband-32bit/`, `autoqa/`)**
+   - `docker/warband-32bit/`: `debian:bookworm-slim` multi-arch `i386` container for GOG DRM-Free `mb_warband_linux`, ALSA null PCM, bundled `libSDL2-2.0.so.0` quarantine, deterministic `ldd` ELFCLASS32 gate, and Xvfb launch (no `mbw_config_linux` / Qt dependencies).
+   - `autoqa/config_gen.py`: launcher-free `$HOME/.mbwarband/{last_module_warband,language.txt,rgl_config.txt}` generator (`logic_stress` & `studio_visual` profiles).
+   - `autoqa/sourcemap.py`: Python 3 AST `build_sourcemap.json` generator and `rgl_log.txt` 0-indexed `LINE NO` reverse resolver with benign warning filtering.
+   - `autoqa/static_audit.py`: 6-class static pre-flight audit (broken BRF/TXT refs & ghost materials, `module.ini` load order, strict Linux case-sensitivity & `font.dds` DXT5 check, binary DDS header/mipmap/orphan audit, `GLShaders/techniques.xml` vs `GLShadersOptimized/*.glsl` redline + `.fx` `SHADER_PORT_MISSING`, skinning shader match).
 
 ## Quick Start
 
@@ -33,24 +23,22 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp config.example.json config.json
-# Edit config.json with your OpenAI-compatible llm_base_url, llm_api_key, and llm_model
 uvicorn gateway.app:app --host 127.0.0.1 --port 8080
 ```
 
-Verify locally:
+Stage 1 AutoQA CLI examples:
 
 ```bash
-curl "http://127.0.0.1:8080/health"
-curl "http://127.0.0.1:8080/wb/tick?seq=1&inf_n=80&cav_n=20&skirm_n=24&art_n=8&e_inf_n=80&e_cav_n=24&e_inf_dist=95&e_cav_dist=30&fmt=pipe"
+python3 -m autoqa.cli gen-config --home-dir /tmp/wb-home --module Native --profile logic_stress
+python3 -m autoqa.cli build-sourcemap --ms-dir /path/to/Module_system --out build_sourcemap.json
+python3 -m autoqa.cli parse-log --log /path/to/rgl_log.txt --sourcemap build_sourcemap.json
+python3 -m autoqa.cli static-audit --mod-dir /path/to/Modules/MyMod --openbrf-dump dump.txt
 ```
-
-## Module System Integration
-
-See [`module_system/README_MOUNT.md`](module_system/README_MOUNT.md) for wiring the Python snippet files into a Quick Battle module.
 
 ## Development & Tests
 
 ```bash
 python3 -m pytest -v
-python3 -m py_compile module_system/*.py
+python3 -m py_compile module_system/*.py autoqa/*.py
+bash -n docker/warband-32bit/entrypoint.sh
 ```

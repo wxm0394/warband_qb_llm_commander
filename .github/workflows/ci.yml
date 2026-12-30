@@ -28,5 +28,8 @@ jobs:
       - name: Run pytest
         run: python -m pytest -v
 
-      - name: Compile-check Module System files
-        run: python -m py_compile module_system/*.py
+      - name: Compile-check Module System and AutoQA Python files
+        run: python -m py_compile module_system/*.py autoqa/*.py
+
+      - name: Syntax-check 32-bit container entrypoint
+        run: bash -n docker/warband-32bit/entrypoint.sh

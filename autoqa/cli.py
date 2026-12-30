@@ -1,0 +1,92 @@
+"""Unified CLI for Stage 1 Native Linux Warband AutoQA gates."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+from .config_gen import SilentLaunchConfig, write_silent_launch_files
+from .sourcemap import build_sourcemap, load_opcode_table, resolve_rgl_log
+from .static_audit import run_static_audit
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="autoqa", description="Native Linux Warband AutoQA Stage 1 CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # gen-config
+    p_cfg = sub.add_parser("gen-config", help="Generate silent $HOME/.mbwarband launch files.")
+    p_cfg.add_argument("--home-dir", type=Path, required=True)
+    p_cfg.add_argument("--module", required=True)
+    p_cfg.add_argument("--lang", default="en")
+    p_cfg.add_argument("--profile", choices=("logic_stress", "studio_visual"), default="logic_stress")
+    p_cfg.add_argument("--width", type=int, default=1280)
+    p_cfg.add_argument("--height", type=int, default=720)
+    p_cfg.add_argument("--max-fps", type=int, default=60)
+
+    # build-sourcemap
+    p_sm = sub.add_parser("build-sourcemap", help="Build AST build_sourcemap.json from Module System.")
+    p_sm.add_argument("--ms-dir", type=Path, required=True)
+    p_sm.add_argument("--out", type=Path, required=True)
+
+    # parse-log
+    p_log = sub.add_parser("parse-log", help="Resolve rgl_log.txt errors via build_sourcemap.json.")
+    p_log.add_argument("--log", type=Path, required=True)
+    p_log.add_argument("--sourcemap", type=Path, default=None)
+    p_log.add_argument("--header-operations", type=Path, default=None)
+
+    # static-audit
+    p_aud = sub.add_parser("static-audit", help="Run Stage 1 static BRF/DDS/case/font/GLShader audit.")
+    p_aud.add_argument("--mod-dir", type=Path, required=True)
+    p_aud.add_argument("--openbrf-dump", type=Path, default=None)
+    p_aud.add_argument("--openbrf-bin", type=Path, default=None)
+    p_aud.add_argument("--out", type=Path, default=None)
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "gen-config":
+        cfg = SilentLaunchConfig(
+            module_name=args.module,
+            language=args.lang,
+            profile=args.profile,
+            display_width=args.width,
+            display_height=args.height,
+            max_framerate=args.max_fps,
+        )
+        written = write_silent_launch_files(args.home_dir, cfg)
+        print(json.dumps({k: str(v) for k, v in written.items()}, indent=2))
+        return 0
+
+    if args.cmd == "build-sourcemap":
+        payload = build_sourcemap(args.ms_dir, out_path=args.out)
+        counts = {k: len(v) for k, v in payload["blocks"].items()}
+        print(json.dumps({"out": str(args.out), "blocks": counts}, indent=2))
+        return 0
+
+    if args.cmd == "parse-log":
+        smap = json.loads(args.sourcemap.read_text(encoding="utf-8")) if args.sourcemap else None
+        opcodes = load_opcode_table(args.header_operations)
+        entries = resolve_rgl_log(args.log.read_text(encoding="utf-8", errors="replace"), smap, opcodes)
+        print(json.dumps([asdict(e) for e in entries], indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "static-audit":
+        report = run_static_audit(
+            mod_dir=args.mod_dir,
+            openbrf_dump_path=args.openbrf_dump,
+            openbrf_bin=args.openbrf_bin,
+        )
+        text = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 0 if report.passed else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
