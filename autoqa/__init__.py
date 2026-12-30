@@ -6,6 +6,7 @@ __all__ = [
     "config_gen",
     "ipc_controller",
     "memory_guard",
+    "orchestrator",
     "patch_verifier",
     "repair_gates",
     "save_rotator",

@@ -36,3 +36,4 @@ jobs:
           bash -n docker/warband-32bit/entrypoint.sh
           bash -n docker/warband-gpu-egl/entrypoint.sh
           bash -n scripts/setup_casefold_storage.sh
+          bash -n scripts/build_openbrf_redux.sh

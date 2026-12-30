@@ -32,6 +32,15 @@ from .studio_capture import STUDIO_VIEWS
 
 logger = logging.getLogger(__name__)
 
+try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    cv2 = None
+
+
+def has_opencv() -> bool:
+    return cv2 is not None
+
 
 @dataclass(frozen=True)
 class VisualFinding:
@@ -57,7 +66,10 @@ def analyze_frame_pixels(
     findings: list[VisualFinding] = []
     h, w, _ = rgb.shape
     f_rgb = rgb.astype(np.float32)
-    luma = 0.299 * f_rgb[:, :, 0] + 0.587 * f_rgb[:, :, 1] + 0.114 * f_rgb[:, :, 2]
+    if cv2 is not None:
+        luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    else:
+        luma = 0.299 * f_rgb[:, :, 0] + 0.587 * f_rgb[:, :, 1] + 0.114 * f_rgb[:, :, 2]
 
     # 1. Full black screen
     mean_luma = float(np.mean(luma))
@@ -344,17 +356,20 @@ class VlmCandidateVerifier:
         api_key: str,
         model: str,
         timeout_s: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout_s = timeout_s
+        self.transport = transport
 
     async def inspect_image(self, image_path: Path, asset_label: str = "") -> list[VisualFinding]:
         b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
         payload = {
             "model": self.model,
             "temperature": 0.0,
+            "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": self.SYSTEM_PROMPT},
                 {
@@ -367,7 +382,7 @@ class VlmCandidateVerifier:
             ],
         }
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=self.timeout_s) as client:
+        async with httpx.AsyncClient(timeout=self.timeout_s, transport=self.transport) as client:
             resp = await client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"]

@@ -29,3 +29,9 @@ python3 -m pytest -v
 python3 -m py_compile module_system/*.py autoqa/*.py
 bash -n docker/warband-32bit/entrypoint.sh docker/warband-gpu-egl/entrypoint.sh scripts/setup_casefold_storage.sh
 ```
+
+## End-to-End Orchestration, Multi-Mod Compose & OpenBRF Redux Builder
+
+- `autoqa/orchestrator.py`: Closed-loop `AutoQARepairOrchestrator` + `CodingAgentClient` connecting `BugTicket` -> AI Coding Agent unified diff -> `SixGatePatchVerifier` with rejection-feedback retries and lawful Gate 6 `ESCALATE_UNFIXABLE` escalation (`python -m autoqa.cli run-repair-loop`).
+- `docker-compose.autoqa.yml`: Multi-mod concurrent isolation stack (`ipc-controller`, `warband-stress-worker`, `warband-studio-gpu` with VirtualGL EGL `/dev/dri`, and `openbrf-static-audit`) using read-only game/harness mounts and isolated `$HOME` + casefold bind mounts.
+- `docker/openbrf-redux/Dockerfile` & `scripts/build_openbrf_redux.sh`: 64-bit native Linux OpenBRF Redux build recipe for headless `openbrf --dump` static pre-flight auditing.
