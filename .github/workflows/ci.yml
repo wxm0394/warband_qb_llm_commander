@@ -31,5 +31,7 @@ jobs:
       - name: Compile-check Module System and AutoQA Python files
         run: python -m py_compile module_system/*.py autoqa/*.py
 
-      - name: Syntax-check 32-bit container entrypoint
-        run: bash -n docker/warband-32bit/entrypoint.sh
+      - name: Syntax-check container and storage shell scripts
+        run: |
+          bash -n docker/warband-32bit/entrypoint.sh
+          bash -n scripts/setup_casefold_storage.sh

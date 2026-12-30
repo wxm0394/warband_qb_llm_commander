@@ -1,44 +1,30 @@
 # warband_qb_llm_commander
 
-Zero-WSE2, Pure Native Linux *Mount & Blade: Warband* (1.171/1.174) Quick Battle LLM opponent commander and **Stage 1 Headless AutoQA Pre-Flight Gate** (`docker/warband-32bit/` + `autoqa/`).
+Zero-WSE2, Pure Native Linux *Mount & Blade: Warband* (1.171/1.174) Quick Battle LLM opponent commander and **Pure Native Linux AutoQA Framework (Stage 1 + Stage 2)**.
 
 ## Architecture
 
-1. **Warband Native Module System & W.R.E.C.K. Plugin (`module_system/`)**
-   - `plugin_llm_commander.py`: single-file compilable Python 3 W.R.E.C.K. plugin (`preprocess_entities(glob)`) using only Native 1.171/1.174 opcodes (`send_message_to_url`, `game_receive_url_response`, `team_give_order`, `team_set_order_position`), with full `try_for_agents` telemetry, `set_fixed_point_multiplier(100)` + `position_set_z_to_ground_level`, and `reg0..reg14 -> reg96..reg110` high-register protection.
-   - `LLM_ENABLE_WSE2_HOOKS = 0` by default for pure Linux Native compatibility while remaining WSE2-safe.
-2. **Local FastAPI Gateway (`gateway/`)**
-   - Runs on `127.0.0.1:8080` and reads API keys from `config.json` or environment variables.
-   - `GET /health`, masked `GET /config`, and non-blocking `latest-wins` `GET /wb/tick` returning 15-field `|`-delimited integers (`reg0..reg14`) with a deterministic 1815 fallback commander.
-3. **Stage 1 Pure Native Linux 32-bit Headless Baseline & Static Pre-Flight (`docker/warband-32bit/`, `autoqa/`)**
-   - `docker/warband-32bit/`: `debian:bookworm-slim` multi-arch `i386` container for GOG DRM-Free `mb_warband_linux`, ALSA null PCM, bundled `libSDL2-2.0.so.0` quarantine, deterministic `ldd` ELFCLASS32 gate, and Xvfb launch (no `mbw_config_linux` / Qt dependencies).
-   - `autoqa/config_gen.py`: launcher-free `$HOME/.mbwarband/{last_module_warband,language.txt,rgl_config.txt}` generator (`logic_stress` & `studio_visual` profiles).
-   - `autoqa/sourcemap.py`: Python 3 AST `build_sourcemap.json` generator and `rgl_log.txt` 0-indexed `LINE NO` reverse resolver with benign warning filtering.
-   - `autoqa/static_audit.py`: 6-class static pre-flight audit (broken BRF/TXT refs & ghost materials, `module.ini` load order, strict Linux case-sensitivity & `font.dds` DXT5 check, binary DDS header/mipmap/orphan audit, `GLShaders/techniques.xml` vs `GLShadersOptimized/*.glsl` redline + `.fx` `SHADER_PORT_MISSING`, skinning shader match).
-
-## Quick Start
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp config.example.json config.json
-uvicorn gateway.app:app --host 127.0.0.1 --port 8080
-```
-
-Stage 1 AutoQA CLI examples:
-
-```bash
-python3 -m autoqa.cli gen-config --home-dir /tmp/wb-home --module Native --profile logic_stress
-python3 -m autoqa.cli build-sourcemap --ms-dir /path/to/Module_system --out build_sourcemap.json
-python3 -m autoqa.cli parse-log --log /path/to/rgl_log.txt --sourcemap build_sourcemap.json
-python3 -m autoqa.cli static-audit --mod-dir /path/to/Modules/MyMod --openbrf-dump dump.txt
-```
+1. **Warband Native Module System & W.R.E.C.K. Plugins (`module_system/`)**
+   - `plugin_llm_commander.py`: single-file compilable Python 3 W.R.E.C.K. plugin for Quick Battle AI command (`try_for_agents` telemetry, `set_fixed_point_multiplier(100)` + `position_set_z_to_ground_level`, `reg0..reg14 -> reg96..reg110` protection, `LLM_ENABLE_WSE2_HOOKS = 0`).
+   - `plugin_autotest_harness.py`: single-file compilable Python 3 W.R.E.C.K. 365-day AutoQA harness (`MAGIC_HEADER = 900101`, `HAS_MORE_FLAG` queue drain via `GET /pull`, `rest_for_hours` fast-forward, overworld patrol, mission 90s timeout & heartbeat watchdogs, `mt_autotest_studio` placeholder).
+2. **Local FastAPI Gateways (`gateway/`, `autoqa/ipc_controller.py`)**
+   - `gateway/`: Quick Battle LLM proxy (`127.0.0.1:8080`, `/health`, `/config`, non-blocking `latest-wins` `/wb/tick`, 15-field `reg0..reg14` wire protocol, deterministic 1815 fallback).
+   - `autoqa/ipc_controller.py`: AutoQA bidirectional HTTP controller (`127.0.0.1:8090`, `/heartbeat`, `/pull`, `/enqueue`, `/status`, explicit `Content-Length`, 6-field `MAGIC_HEADER|CMD_ID|HAS_MORE_FLAG|arg0|arg1|arg2`, 365-day `CampaignStressPlanner`).
+3. **Stage 1: 32-bit Headless Baseline & Static Pre-Flight (`docker/warband-32bit/`, `autoqa/`)**
+   - `docker/warband-32bit/`: `debian:bookworm-slim` multi-arch `i386` container for GOG DRM-Free `mb_warband_linux`, ALSA null PCM, bundled `libSDL2-2.0.so.0` quarantine, deterministic `ldd` ELFCLASS32 gate, Xvfb launch.
+   - `autoqa/config_gen.py`: launcher-free `$HOME/.mbwarband/{last_module_warband,language.txt,rgl_config.txt}` (`logic_stress` & `studio_visual`).
+   - `autoqa/sourcemap.py`: Python 3 AST `build_sourcemap.json` generator + `rgl_log.txt` 0-indexed `LINE NO` reverse resolver.
+   - `autoqa/static_audit.py`: 6-class static pre-flight audit (broken BRF/TXT refs, ghost materials, `module.ini`, Linux case-sensitivity & `font.dds` DXT5, binary DDS headers/orphans, `GLShaders/techniques.xml` vs `GLShadersOptimized/*.glsl`, skinning shaders).
+4. **Stage 2: Case-Insensitive Storage, 365-Day Stress Loop & Forensics (`scripts/`, `autoqa/`)**
+   - `scripts/setup_casefold_storage.sh`: OpenZFS `casesensitivity=insensitive` clones and standalone `ext4 -O casefold` loopback bind-mounts (strictly blocking `/var/lib/docker` `overlay2` conflicts).
+   - `autoqa/memory_guard.py`: `/proc/<pid>/status` `VmSize > 2.6 GiB` and 30-day periodic cold-restart circuit breaker.
+   - `autoqa/save_rotator.py`: `sg00.sav`–`sg08.sav` 9-slot ring buffer, permanent Day 30/90/180/365 milestone archives, `xdotool key F12` + stability verification, atomic slot-0 restore.
+   - `autoqa/watchdog.py`: `gdb --batch` launch/attach/core wrappers, stripped 32-bit backtrace triage, and 30-second heartbeat watchdog (`HANG_OR_MODAL_BLOCK`).
 
 ## Development & Tests
 
 ```bash
 python3 -m pytest -v
 python3 -m py_compile module_system/*.py autoqa/*.py
-bash -n docker/warband-32bit/entrypoint.sh
+bash -n docker/warband-32bit/entrypoint.sh scripts/setup_casefold_storage.sh
 ```
