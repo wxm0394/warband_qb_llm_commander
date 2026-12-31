@@ -113,7 +113,12 @@ class SixGatePatchVerifier:
             )
 
         # Gate 2: AST & Diff Anti-Tamper
-        g2 = self.ast_gate.check(diff_text, before_sources=before_sources, after_sources=after_sources)
+        g2 = self.ast_gate.check(
+            diff_text,
+            before_sources=before_sources,
+            after_sources=after_sources,
+            require_py_sources=require_all_gates,
+        )
         results.append(g2)
         if not g2.passed:
             return VerificationSummary(verdict="REJECTED", gate_results=results)

@@ -201,7 +201,10 @@ def _pipe_response(body: str) -> PlainTextResponse:
 def create_ipc_app(
     planner: CampaignStressPlanner | None = None,
     clock: Callable[[], float] = time.monotonic,
+    target_days: int | None = None,
 ) -> FastAPI:
+    if planner is None and target_days is not None:
+        planner = CampaignStressPlanner(target_days=target_days)
     state = AutoQAIPCState(planner=planner, clock=clock)
     app = FastAPI(title="Warband AutoQA Local HTTP IPC Controller", version="0.2.0")
     app.state.ipc = state
@@ -292,7 +295,7 @@ def main() -> None:
     host = os.environ.get("AUTOQA_IPC_HOST", "0.0.0.0")
     port = int(os.environ.get("AUTOQA_IPC_PORT", "8090"))
     target_days = int(os.environ.get("AUTOQA_TARGET_DAYS", "365"))
-    app = create_ipc_app(target_days=target_days)
+    app = create_ipc_app(planner=CampaignStressPlanner(target_days=target_days))
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 

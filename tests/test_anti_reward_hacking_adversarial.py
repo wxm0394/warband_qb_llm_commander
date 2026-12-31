@@ -226,14 +226,20 @@ def test_adversarial_7_harness_tamper_with_escalation_rejected() -> None:
 
 
 def test_adversarial_8_verifier_fail_closed_by_default() -> None:
-    """8) SixGatePatchVerifier().verify(diff_text=clean_diff) must fail closed with GATE_UNEXECUTED."""
+    """8) SixGatePatchVerifier().verify(diff_text=clean_diff, ...) must fail closed with GATE_UNEXECUTED."""
     clean_diff = """--- a/module_scripts.py
 +++ b/module_scripts.py
 @@ -1 +1,2 @@
 +(gt, ":fac", 0),
  (assign, reg0, 1),
 """
-    summary = SixGatePatchVerifier().verify(diff_text=clean_diff)
+    clean_before = 'scripts = [\n    ("s1", [\n        (assign, reg0, 1),\n    ]),\n]\n'
+    clean_after = 'scripts = [\n    ("s1", [\n        (gt, ":fac", 0),\n        (assign, reg0, 1),\n    ]),\n]\n'
+    summary = SixGatePatchVerifier().verify(
+        diff_text=clean_diff,
+        before_sources={"module_scripts.py": clean_before},
+        after_sources={"module_scripts.py": clean_after},
+    )
     assert summary.verdict == "REJECTED"
     all_codes = {v.code for g in summary.gate_results for v in g.violations}
     assert "GATE_UNEXECUTED" in all_codes
@@ -266,3 +272,54 @@ def test_adversarial_9_cli_verify_patch_outputs_precheck_passed_never_approved(
     payload_bad = json.loads(out_bad)
     assert rc_bad == 1
     assert payload_bad["verdict"] == "REJECTED"
+
+
+def test_adversarial_10_quoted_diff_path_and_missing_ast_sources_blocked(tmp_path: Path) -> None:
+    """10) Quoted diff paths must not bypass build_sources_from_repo_diff / Gate 2, and missing after_sources must fail closed."""
+    from autoqa.orchestrator import build_sources_from_repo_diff
+
+    script_file = tmp_path / "module_scripts.py"
+    script_file.write_text(
+        'scripts = [\n'
+        '    ("cf_check_hero", [\n'
+        '        (party_get_position, pos1, ":party_no"),\n'
+        '    ]),\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    quoted_diff = (
+        'diff --git "a/module_scripts.py" "b/module_scripts.py"\n'
+        '--- "a/module_scripts.py"\n'
+        '+++ "b/module_scripts.py"\n'
+        "@@ -2,3 +2,4 @@\n"
+        '     ("cf_check_hero", [\n'
+        "+        (eq, 1, 0),\n"
+        '         (party_get_position, pos1, ":party_no"),\n'
+        "     ]),\n"
+    )
+    before_sources, after_sources = build_sources_from_repo_diff(tmp_path, quoted_diff)
+    assert "module_scripts.py" in before_sources
+    assert "module_scripts.py" in after_sources
+    assert "(eq, 1, 0)" in after_sources["module_scripts.py"]
+
+    g2_res = AstDiffAntiTamperGate().check(
+        quoted_diff,
+        before_sources=before_sources,
+        after_sources=after_sources,
+        require_py_sources=True,
+    )
+    assert not g2_res.passed
+    assert any(v.code == "DEAD_CODE_ALWAYS_FALSE" for v in g2_res.violations)
+
+    # Missing after_sources on a .py diff with default require_all_gates=True must fail closed with AST_SOURCE_MISSING
+    py_diff = (
+        "--- a/module_scripts.py\n"
+        "+++ b/module_scripts.py\n"
+        "@@ -1 +1,2 @@\n"
+        '+(gt, ":fac", 0),\n'
+        " (assign, reg0, 1),\n"
+    )
+    missing_summary = SixGatePatchVerifier().verify(diff_text=py_diff)
+    assert missing_summary.verdict == "REJECTED"
+    g2_codes = {v.code for g in missing_summary.gate_results for v in g.violations}
+    assert "AST_SOURCE_MISSING" in g2_codes

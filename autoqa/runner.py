@@ -9,6 +9,7 @@ IPC controller `/status` endpoint, and enforces:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -23,6 +24,8 @@ from .memory_guard import MemoryCircuitBreaker, read_process_vmsize_gib
 from .save_rotator import SavegameRotator, send_f12_quicksave, wait_for_save_stable
 from .studio_capture import MitShmCapturer
 from .watchdog import HeartbeatWatchdog, WatchdogReport
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -41,10 +44,12 @@ class SupervisorConfig:
     startup_grace_s: float = 45.0
     poll_interval_s: float = 2.0
     max_restarts: int = 20
+    save_dir: Path | None = None
 
     @classmethod
     def from_env(cls) -> "SupervisorConfig":
         port = os.environ.get("AUTOQA_IPC_PORT", "8090")
+        save_dir_env = os.environ.get("WARBAND_SAVE_DIR", "").strip()
         return cls(
             warband_dir=Path(os.environ.get("WARBAND_DIR", "/opt/warband")),
             module_name=os.environ.get("WARBAND_MODULE", "Native"),
@@ -60,6 +65,7 @@ class SupervisorConfig:
             startup_grace_s=float(os.environ.get("AUTOQA_STARTUP_GRACE_S", "45")),
             poll_interval_s=float(os.environ.get("AUTOQA_POLL_INTERVAL_S", "2")),
             max_restarts=int(os.environ.get("AUTOQA_MAX_RESTARTS", "20")),
+            save_dir=Path(save_dir_env) if save_dir_env else None,
         )
 
 
@@ -88,7 +94,7 @@ class WarbandProcessSupervisor:
             timeout_seconds=cfg.heartbeat_timeout_s,
             clock_fn=clock_fn,
         )
-        save_dir = cfg.warband_home / "Mount&Blade Warband Savegames" / cfg.module_name
+        save_dir = cfg.save_dir or (cfg.warband_home / ".mbwarband" / "Savegames" / cfg.module_name)
         archive_dir = cfg.artifacts_dir / "save_snapshots" / cfg.module_name
         self.rotator = SavegameRotator(save_dir=save_dir, archive_dir=archive_dir)
         self._last_seen_day = 0
@@ -163,8 +169,8 @@ class WarbandProcessSupervisor:
             )
             try:
                 f12_fn(display=self.cfg.display)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("F12 quicksave trigger failed on display %s: %s", self.cfg.display, exc)
             try:
                 if hasattr(self.rotator, "wait_for_save_stable"):
                     self.rotator.wait_for_save_stable(timeout_s=save_wait_timeout_s)
@@ -174,15 +180,24 @@ class WarbandProcessSupervisor:
                         prev_mtime_ns=prev_mtime,
                         timeout_seconds=save_wait_timeout_s,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Waiting for quicksave %s to stabilize failed: %s",
+                    self.rotator.quicksave_path,
+                    exc,
+                )
             try:
                 if hasattr(self.rotator, "rotate_latest_quicksave"):
                     self.rotator.rotate_latest_quicksave(game_day=self._last_seen_day)
                 else:
                     self.rotator.rotate_from_quicksave(game_day=self._last_seen_day)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Savegame rotation failed for %s (day=%s): %s",
+                    self.rotator.quicksave_path,
+                    self._last_seen_day,
+                    exc,
+                )
             self.breaker.record_restart(self._last_seen_day)
             try:
                 kill_fn(pid, signal.SIGTERM)

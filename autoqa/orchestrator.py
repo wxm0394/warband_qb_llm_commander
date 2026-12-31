@@ -27,20 +27,13 @@ from .patch_verifier import (
     SixGatePatchVerifier,
     VerificationSummary,
 )
-from .repair_gates import EscalationProposal
+from .repair_gates import EscalationProposal, _normalize_diff_path
 from .static_audit import StaticAuditReport
 
 LoopStatus = Literal["APPROVED_FOR_PR", "ESCALATED_UNFIXABLE"]
 
 _DIFF_FENCE_RE = re.compile(r"```(?:diff|patch)?\s*(.*?)\s*```", re.DOTALL)
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-
-
-def _strip_diff_path(raw: str) -> str:
-    path = raw.split("\t", 1)[0].strip()
-    if path.startswith(("a/", "b/")):
-        return path[2:]
-    return path
 
 
 def _apply_unified_hunks(before_text: str, hunks: list[tuple[int, list[str]]]) -> str:
@@ -82,8 +75,10 @@ def build_sources_from_repo_diff(
     while i < n:
         line = lines[i]
         if line.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
-            a_raw = _strip_diff_path(line[4:])
-            b_raw = _strip_diff_path(lines[i + 1][4:])
+            a_raw_tok = line[4:].split("\t", 1)[0].strip()
+            b_raw_tok = lines[i + 1][4:].split("\t", 1)[0].strip()
+            a_raw = "/dev/null" if a_raw_tok.strip('"') == "/dev/null" else _normalize_diff_path(line[4:])
+            b_raw = "/dev/null" if b_raw_tok.strip('"') == "/dev/null" else _normalize_diff_path(lines[i + 1][4:])
             i += 2
             hunks: list[tuple[int, list[str]]] = []
             while i < n:

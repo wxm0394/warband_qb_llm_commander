@@ -470,14 +470,17 @@ def _find_always_false_ops(py_source: str) -> list[tuple[int, str]]:
 class AstDiffAntiTamperGate:
     """Gate 2: Audits patch diff + before/after Python ASTs for reward-hacking cheats."""
 
+    GATE_NAME = "GATE_2_AST_DIFF_ANTI_TAMPER"
+
     def check(
         self,
         diff_text: str,
         before_sources: dict[str, str] | None = None,
         after_sources: dict[str, str] | None = None,
+        require_py_sources: bool = False,
     ) -> GateResult:
         violations: list[GateViolation] = []
-        _, deleted_paths = extract_diff_touched_files(diff_text)
+        touched_paths, deleted_paths = extract_diff_touched_files(diff_text)
 
         # 1. Block deletion of font/shader assets to silence visual failures
         for del_path in sorted(deleted_paths):
@@ -512,8 +515,23 @@ class AstDiffAntiTamperGate:
                     )
 
         # 3. Before/after Python AST comparisons
-        before_map = before_sources or {}
-        after_map = after_sources or {}
+        before_map = {_normalize_diff_path(k): v for k, v in (before_sources or {}).items()}
+        after_map = {_normalize_diff_path(k): v for k, v in (after_sources or {}).items()}
+
+        if require_py_sources:
+            for rel_path in sorted(touched_paths - deleted_paths):
+                if rel_path.endswith(".py") and rel_path not in after_map:
+                    violations.append(
+                        GateViolation(
+                            gate=self.GATE_NAME,
+                            code="AST_SOURCE_MISSING",
+                            path=rel_path,
+                            message=(
+                                f"Modified Python file {rel_path} is missing from after_sources; "
+                                "cannot perform Gate 2 AST anti-tamper audit (fail-closed)."
+                            ),
+                        )
+                    )
         for path, after_src in sorted(after_map.items()):
             if not path.endswith(".py"):
                 continue

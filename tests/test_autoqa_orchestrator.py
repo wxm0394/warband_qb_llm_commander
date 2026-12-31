@@ -65,7 +65,22 @@ def test_orchestrator_rejects_cheating_then_approves_valid_retry() -> None:
         attempts_seen.append(feedback)
         if len(attempts_seen) == 1:
             return AgentPatchProposal(diff_text=CHEATING_DIFF, rationale="try to disable gate")
-        return AgentPatchProposal(diff_text=GOOD_DIFF, rationale="guard party_is_active")
+        return AgentPatchProposal(
+            diff_text=GOOD_DIFF,
+            before_sources={
+                "module_scripts.py": 'scripts = [\n    ("cf_check_hero", [\n        (party_get_position, pos1, ":party_no"),\n    ]),\n]\n'
+            },
+            after_sources={
+                "module_scripts.py": (
+                    'scripts = [\n    ("cf_check_hero", [\n'
+                    '        (ge, ":party_no", 0),\n'
+                    '        (party_is_active, ":party_no"),\n'
+                    '        (party_get_position, pos1, ":party_no"),\n'
+                    "    ]),\n]\n"
+                )
+            },
+            rationale="guard party_is_active",
+        )
 
     orch = AutoQARepairOrchestrator(max_attempts=3)
     res = orch.run_repair_loop(
@@ -546,3 +561,37 @@ def test_compose_preflight_and_entrypoints_hardening() -> None:
         assert "exec python3" not in src
         assert "exec ./mb_warband_linux" not in src
         assert "exec vglrun" not in src
+
+
+def test_ipc_controller_create_app_target_days_and_planner() -> None:
+    from autoqa.ipc_controller import CampaignStressPlanner, create_ipc_app
+
+    app_by_days = create_ipc_app(target_days=365)
+    assert app_by_days.state.ipc.planner is not None
+    assert app_by_days.state.ipc.planner.target_days == 365
+
+    app_by_planner = create_ipc_app(planner=CampaignStressPlanner(target_days=365))
+    assert app_by_planner.state.ipc.planner is not None
+    assert app_by_planner.state.ipc.planner.target_days == 365
+
+
+def test_runner_default_native_linux_save_dir_and_env_override(tmp_path: Path, monkeypatch) -> None:
+    from autoqa.runner import SupervisorConfig, WarbandProcessSupervisor
+
+    cfg = SupervisorConfig(
+        warband_dir=tmp_path / "warband",
+        module_name="SnS_remake",
+        warband_home=tmp_path / "home",
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    sup = WarbandProcessSupervisor(cfg)
+    assert sup.rotator.save_dir == tmp_path / "home" / ".mbwarband" / "Savegames" / "SnS_remake"
+
+    custom_save_dir = tmp_path / "custom_saves"
+    monkeypatch.setenv("WARBAND_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("WARBAND_MODULE", "SnS_remake")
+    monkeypatch.setenv("WARBAND_SAVE_DIR", str(custom_save_dir))
+    env_cfg = SupervisorConfig.from_env()
+    assert env_cfg.save_dir == custom_save_dir
+    env_sup = WarbandProcessSupervisor(env_cfg)
+    assert env_sup.rotator.save_dir == custom_save_dir
