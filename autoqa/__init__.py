@@ -9,6 +9,7 @@ __all__ = [
     "orchestrator",
     "patch_verifier",
     "repair_gates",
+    "runner",
     "save_rotator",
     "sourcemap",
     "static_audit",

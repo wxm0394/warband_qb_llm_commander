@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Pure Native Linux 32-bit GPU Studio & 3D Stress Entrypoint (Xvfb + 32-bit VirtualGL EGL).
+# Supports immutable read-only /opt/warband_base mount via writable /opt/warband symlink overlay.
 set -euo pipefail
 
+WARBAND_BASE_DIR="${WARBAND_BASE_DIR:-/opt/warband_base}"
+WARBAND_MOD_DIR="${WARBAND_MOD_DIR:-/opt/warband_mod}"
 WARBAND_DIR="${WARBAND_DIR:-/opt/warband}"
-WARBAND_BIN="${WARBAND_DIR}/mb_warband_linux"
-WARBAND_HOME="${WARBAND_HOME:-/var/lib/warband-home}"
+WARBAND_HOME="${WARBAND_HOME:-${HOME:-/var/lib/warband-home}}"
 WARBAND_MODULE="${WARBAND_MODULE:-Native}"
 WARBAND_LANG="${WARBAND_LANG:-en}"
 WARBAND_PROFILE="${WARBAND_PROFILE:-studio_visual}"
@@ -12,23 +14,53 @@ DISPLAY_NUM="${DISPLAY_NUM:-99}"
 VGL_DISPLAY="${VGL_DISPLAY:-egl}"
 VAAPI_DEVICE="${VAAPI_DEVICE:-/dev/dri/renderD128}"
 AUTOQA_RECORD_VIDEO="${AUTOQA_RECORD_VIDEO:-0}"
+AUTOQA_SUPERVISE="${AUTOQA_SUPERVISE:-1}"
 RECORD_OUT="${RECORD_OUT:-/var/lib/autoqa-artifacts/rolling_capture.mp4}"
 CHECK_ONLY="${1:-}"
 
 export HOME="${WARBAND_HOME}"
+export WARBAND_HOME
+export WARBAND_DIR
+export WARBAND_MODULE
 export VGL_DISPLAY
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-dummy}"
 export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS="${SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS:-0}"
 export LD_LIBRARY_PATH="${WARBAND_DIR}:/usr/lib/i386-linux-gnu:${LD_LIBRARY_PATH:-}"
 
-mkdir -p "${WARBAND_HOME}/.mbwarband" "$(dirname "${RECORD_OUT}")"
+mkdir -p "${WARBAND_HOME}/.mbwarband" "${WARBAND_DIR}" "$(dirname "${RECORD_OUT}")"
 
-# Quarantine legacy bundled libSDL2-2.0.so.0 (links obsolete libsndio.so.6.1)
-if [[ -f "${WARBAND_DIR}/libSDL2-2.0.so.0" ]]; then
-    mv -f "${WARBAND_DIR}/libSDL2-2.0.so.0" "${WARBAND_DIR}/libSDL2-2.0.so.0.bundled.disabled" || true
+# Assemble writable symlink view from read-only GOG base, skipping bundled legacy libSDL2-2.0.so.0
+if [[ -d "${WARBAND_BASE_DIR}" && "${WARBAND_BASE_DIR}" != "${WARBAND_DIR}" ]]; then
+    for entry in "${WARBAND_BASE_DIR}"/*; do
+        [[ -e "${entry}" ]] || continue
+        name="$(basename "${entry}")"
+        if [[ "${name}" == "libSDL2-2.0.so.0" ]]; then
+            continue
+        fi
+        if [[ "${name}" == "Modules" && -d "${entry}" ]]; then
+            mkdir -p "${WARBAND_DIR}/Modules"
+            for mod_entry in "${entry}"/*; do
+                [[ -e "${mod_entry}" ]] || continue
+                mname="$(basename "${mod_entry}")"
+                ln -sfn "${mod_entry}" "${WARBAND_DIR}/Modules/${mname}"
+            done
+        else
+            ln -sfn "${entry}" "${WARBAND_DIR}/${name}"
+        fi
+    done
+else
+    if [[ -f "${WARBAND_DIR}/libSDL2-2.0.so.0" ]]; then
+        mv -f "${WARBAND_DIR}/libSDL2-2.0.so.0" "${WARBAND_DIR}/libSDL2-2.0.so.0.bundled.disabled" || true
+    fi
 fi
 
-# Ensure libGLEW.so.1.10 / libGLEW.so.2.1 symlink fallback if game dir lacks bundled GLEW
+# Bind casefold-backed Mod directory into Modules/${WARBAND_MODULE}
+if [[ -d "${WARBAND_MOD_DIR}" ]]; then
+    mkdir -p "${WARBAND_DIR}/Modules"
+    ln -sfn "${WARBAND_MOD_DIR}" "${WARBAND_DIR}/Modules/${WARBAND_MODULE}"
+fi
+
+# Ensure libGLEW.so.1.10 / libGLEW.so.2.1 symlink fallback in writable WARBAND_DIR
 SYS_GLEW="$(ls /usr/lib/i386-linux-gnu/libGLEW.so.* 2>/dev/null | head -n 1 || true)"
 if [[ -n "${SYS_GLEW}" ]]; then
     for soname in libGLEW.so.1.10 libGLEW.so.2.1; do
@@ -55,6 +87,7 @@ if [[ ! -e "${VAAPI_DEVICE}" ]]; then
     echo "[gpu-entrypoint] WARNING: GPU render node ${VAAPI_DEVICE} not mounted; EGL hardware acceleration may fail." >&2
 fi
 
+WARBAND_BIN="${WARBAND_DIR}/mb_warband_linux"
 if [[ ! -x "${WARBAND_BIN}" ]]; then
     echo "[gpu-entrypoint] ERROR: ${WARBAND_BIN} not found or not executable." >&2
     exit 1
@@ -120,7 +153,12 @@ if [[ "${AUTOQA_RECORD_VIDEO}" == "1" ]]; then
 fi
 
 cd "${WARBAND_DIR}"
-vglrun -d "${VGL_DISPLAY}" ./mb_warband_linux &
+if [[ "${AUTOQA_SUPERVISE}" == "1" ]]; then
+    export AUTOQA_USE_VGL=1
+    python3 -m autoqa.runner &
+else
+    vglrun -d "${VGL_DISPLAY}" ./mb_warband_linux &
+fi
 APP_PID=$!
 
 set +e

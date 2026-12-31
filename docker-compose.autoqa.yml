@@ -1,65 +1,93 @@
 # Pure Native Linux Warband AutoQA Multi-Mod Concurrent Isolation Stack
 # Blueprint Sections 1.3, 2.1, 3.3, 5.1:
-# - Zero Wine / Zero Proton / Zero WSE2
+# - Zero WSE2 / Zero compatibility layers (pure native 32-bit Linux OpenGL + SDL2)
 # - Read-only base GOG 1.171/1.174 game mount + read-only AutoQA harness mount
 # - Isolated per-worker $HOME and casefold-backed Mod bind-mount (never Docker overlay2)
-# - Separate 32-bit headless logic/365-day stress workers and 32-bit VirtualGL (EGL) GPU studio worker
+# - Shared loopback IPC (127.0.0.1:8090) matching plugin_autotest_harness.py
+# - Separate 32-bit headless logic/365-day stress worker and 32-bit VirtualGL (EGL) GPU studio worker
 
 services:
   ipc-controller:
-    image: python:3.11-slim
-    working_dir: /workspace
-    command: ["python3", "-m", "autoqa.ipc_controller"]
+    build:
+      context: .
+      dockerfile: docker/warband-32bit/Dockerfile
+    entrypoint: ["python3", "-m", "autoqa.ipc_controller"]
     ports:
-      - "127.0.0.1:${AUTOQA_IPC_PORT:-18080}:18080"
+      - "127.0.0.1:${AUTOQA_IPC_PORT:-8090}:${AUTOQA_IPC_PORT:-8090}"
     volumes:
-      - ./:/workspace:ro
-      - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/artifacts:rw
+      - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/var/lib/autoqa-artifacts:rw
     environment:
       AUTOQA_IPC_HOST: "0.0.0.0"
-      AUTOQA_IPC_PORT: "18080"
+      AUTOQA_IPC_PORT: "${AUTOQA_IPC_PORT:-8090}"
+      AUTOQA_TARGET_DAYS: "${AUTOQA_TARGET_DAYS:-365}"
 
   warband-stress-worker:
     build:
-      context: ./docker/warband-32bit
+      context: .
+      dockerfile: docker/warband-32bit/Dockerfile
     depends_on:
       - ipc-controller
+    network_mode: "service:ipc-controller"
+    shm_size: "1gb"
+    cap_add:
+      - SYS_PTRACE
     environment:
+      WARBAND_BASE_DIR: "/opt/warband_base"
+      WARBAND_MOD_DIR: "/opt/warband_mod"
+      WARBAND_HOME: "/home/warband"
+      HOME: "/home/warband"
       WARBAND_MODULE: "${WARBAND_MODULE:-Native}"
       WARBAND_LANG: "${WARBAND_LANG:-en}"
       WARBAND_PROFILE: "logic_stress"
       SDL_AUDIODRIVER: "dummy"
-      HOME: "/home/warband"
-      AUTOQA_IPC_URL: "http://ipc-controller:18080"
+      AUTOQA_IPC_PORT: "${AUTOQA_IPC_PORT:-8090}"
+      AUTOQA_IPC_URL: "http://127.0.0.1:${AUTOQA_IPC_PORT:-8090}"
+      AUTOQA_ARTIFACTS_DIR: "/var/lib/autoqa-artifacts"
+      AUTOQA_SUPERVISE: "${AUTOQA_SUPERVISE:-1}"
     volumes:
       - ${WARBAND_BASE_DIR:-/opt/warband_gog_base}:/opt/warband_base:ro
       - ${WARBAND_CASEFOLD_MOD_DIR:-/mnt/warband_casefold/mod}:/opt/warband_mod:rw
       - ${AUTOQA_HARNESS_DIR:-./autoqa}:/opt/autoqa_harness:ro
+      - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/var/lib/autoqa-artifacts:rw
       - worker_stress_home:/home/warband:rw
-    deploy:
-      replicas: ${AUTOQA_STRESS_REPLICAS:-1}
 
   warband-studio-gpu:
     build:
-      context: ./docker/warband-gpu-egl
+      context: .
+      dockerfile: docker/warband-gpu-egl/Dockerfile
     profiles: ["gpu-studio"]
     depends_on:
       - ipc-controller
+    network_mode: "service:ipc-controller"
+    shm_size: "1gb"
+    cap_add:
+      - SYS_PTRACE
+    group_add:
+      - video
+      - render
     devices:
       - /dev/dri:/dev/dri
     environment:
+      WARBAND_BASE_DIR: "/opt/warband_base"
+      WARBAND_MOD_DIR: "/opt/warband_mod"
+      WARBAND_HOME: "/home/warband"
+      HOME: "/home/warband"
       WARBAND_MODULE: "${WARBAND_MODULE:-Native}"
       WARBAND_LANG: "${WARBAND_LANG:-en}"
       WARBAND_PROFILE: "studio_visual"
       SDL_AUDIODRIVER: "dummy"
       VGL_DISPLAY: "egl"
-      HOME: "/home/warband"
-      AUTOQA_IPC_URL: "http://ipc-controller:18080"
+      VAAPI_DEVICE: "${VAAPI_DEVICE:-/dev/dri/renderD128}"
+      AUTOQA_RECORD_VIDEO: "${AUTOQA_RECORD_VIDEO:-1}"
+      AUTOQA_IPC_PORT: "${AUTOQA_IPC_PORT:-8090}"
+      AUTOQA_IPC_URL: "http://127.0.0.1:${AUTOQA_IPC_PORT:-8090}"
+      AUTOQA_ARTIFACTS_DIR: "/var/lib/autoqa-artifacts"
+      AUTOQA_SUPERVISE: "${AUTOQA_SUPERVISE:-1}"
     volumes:
       - ${WARBAND_BASE_DIR:-/opt/warband_gog_base}:/opt/warband_base:ro
       - ${WARBAND_CASEFOLD_MOD_DIR:-/mnt/warband_casefold/mod}:/opt/warband_mod:rw
       - ${AUTOQA_HARNESS_DIR:-./autoqa}:/opt/autoqa_harness:ro
-      - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/artifacts:rw
+      - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/var/lib/autoqa-artifacts:rw
       - worker_studio_home:/home/warband:rw
 
   openbrf-static-audit:
@@ -69,7 +97,7 @@ services:
     profiles: ["static-audit"]
     volumes:
       - ${WARBAND_CASEFOLD_MOD_DIR:-/mnt/warband_casefold/mod}:/opt/warband_mod:ro
-      - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/artifacts:rw
+      - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/var/lib/autoqa-artifacts:rw
 
 volumes:
   worker_stress_home:

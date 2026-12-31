@@ -37,3 +37,4 @@ jobs:
           bash -n docker/warband-gpu-egl/entrypoint.sh
           bash -n scripts/setup_casefold_storage.sh
           bash -n scripts/build_openbrf_redux.sh
+          bash -n scripts/preflight_gpu_host.sh

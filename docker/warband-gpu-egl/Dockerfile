@@ -39,6 +39,10 @@ RUN dpkg --add-architecture i386 \
         x11-utils \
         xdotool \
         ffmpeg \
+        libva2 \
+        mesa-va-drivers \
+        intel-media-va-driver \
+        vainfo \
         tesseract-ocr \
         gdb \
         inotify-tools \
