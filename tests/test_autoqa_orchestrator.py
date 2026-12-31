@@ -77,6 +77,7 @@ def test_orchestrator_rejects_cheating_then_approves_valid_retry() -> None:
         holdout_fn=lambda _d: DynamicTrackOutcome(track_name="holdout", passed=True),
         metrics_fn=lambda _d: _healthy_metrics(),
         repaired_targets=["script_cf_check_hero"],
+        require_all_gates=True,
     )
     assert res.status == "APPROVED_FOR_PR"
     assert res.attempts_used == 2
@@ -112,6 +113,7 @@ def test_orchestrator_exhausts_retries_and_escalates() -> None:
     res = AutoQARepairOrchestrator(max_attempts=2).run_repair_loop(
         ticket=ticket,
         agent_fn=lambda _t, _fb: AgentPatchProposal(diff_text=CHEATING_DIFF),
+        require_all_gates=True,
     )
     assert res.status == "ESCALATED_UNFIXABLE"
     assert res.attempts_used == 2
@@ -195,7 +197,8 @@ def test_cli_run_repair_loop_offline(tmp_path: Path, capsys) -> None:
     rc = cli_main(["run-repair-loop", "--ticket", str(t_path), "--diff", str(d_path)])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["status"] == "APPROVED_FOR_PR"
+    assert out["status"] == "PRECHECK_PASSED"
+    assert out["precheck_only"] is True
 
 
 def test_openbrf_builder_and_compose_stack_compliance() -> None:
@@ -212,7 +215,7 @@ def test_openbrf_builder_and_compose_stack_compliance() -> None:
     assert "warband-studio-gpu:" in non_comment_compose
     assert "openbrf-static-audit:" in non_comment_compose
     assert "/opt/warband_base:ro" in non_comment_compose
-    assert "/opt/autoqa_harness:ro" in non_comment_compose
+    assert "/opt/autoqa_harness/autoqa:ro" in non_comment_compose
     assert 'VGL_DISPLAY: "egl"' in non_comment_compose
     assert "/dev/dri:/dev/dri" in non_comment_compose
     assert "wine" not in non_comment_compose.lower()
@@ -281,8 +284,8 @@ def test_gpu_host_deployment_files_and_port_alignment() -> None:
     assert 'shm_size: "1gb"' in compose
     assert "SYS_PTRACE" in compose
     assert "8090" in compose
-    assert "- video" in compose
-    assert "- render" in compose
+    assert "${VIDEO_GID:-video}" in compose
+    assert "${RENDER_GID:-render}" in compose
 
     gpu_df = (REPO_ROOT / "docker" / "warband-gpu-egl" / "Dockerfile").read_text(encoding="utf-8")
     assert "mesa-va-drivers" in gpu_df
@@ -302,3 +305,244 @@ def test_gpu_host_deployment_files_and_port_alignment() -> None:
     preflight = (REPO_ROOT / "scripts" / "preflight_gpu_host.sh").read_text(encoding="utf-8")
     assert "x86_64" in preflight
     assert "--check-only" in preflight
+
+
+def test_runner_watchdog_aborts_on_stale_heartbeat_count(tmp_path: Path) -> None:
+    import signal
+    import subprocess
+    from autoqa.runner import SupervisorConfig, WarbandProcessSupervisor
+
+    cfg = SupervisorConfig(
+        warband_dir=tmp_path / "warband",
+        module_name="Native",
+        warband_home=tmp_path / "home",
+        artifacts_dir=tmp_path / "artifacts",
+        heartbeat_timeout_s=30.0,
+        startup_grace_s=10.0,
+    )
+    now = [0.0]
+    sup = WarbandProcessSupervisor(cfg, clock_fn=lambda: now[0])
+    signals_sent: list[tuple[int, int]] = []
+
+    def fake_gdb(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="#0 in mb_warband_linux", stderr="")
+
+    # First heartbeat advances count from 0 -> 5 at t=5s
+    now[0] = 5.0
+    out1 = sup.poll_once(
+        pid=5001,
+        ipc_status={"heartbeat_count": 5, "telemetry": {"day": 3}},
+        vm_size_gib=1.0,
+        gdb_runner=fake_gdb,
+        kill_fn=lambda pid, sig: signals_sent.append((pid, int(sig))),
+    )
+    assert out1["action"] == "CONTINUE"
+
+    # Repeated stale /status with same heartbeat_count=5 at t=20s must NOT feed watchdog
+    now[0] = 20.0
+    out2 = sup.poll_once(
+        pid=5001,
+        ipc_status={"heartbeat_count": 5, "telemetry": {"day": 3}},
+        vm_size_gib=1.0,
+        gdb_runner=fake_gdb,
+        kill_fn=lambda pid, sig: signals_sent.append((pid, int(sig))),
+    )
+    assert out2["action"] == "CONTINUE"
+
+    # At t=40s (35s since last fresh heartbeat at t=5s), still same heartbeat_count=5 -> WATCHDOG_ABORT
+    now[0] = 40.0
+    out3 = sup.poll_once(
+        pid=5001,
+        ipc_status={"heartbeat_count": 5, "telemetry": {"day": 3}},
+        vm_size_gib=1.0,
+        capture_fn=lambda p: (p.parent.mkdir(parents=True, exist_ok=True), p.write_bytes(b"png"), p)[2],
+        gdb_runner=fake_gdb,
+        kill_fn=lambda pid, sig: signals_sent.append((pid, int(sig))),
+    )
+    assert out3["action"] == "WATCHDOG_ABORT"
+    assert signals_sent[-1] == (5001, int(signal.SIGABRT))
+
+
+def test_runner_circuit_restart_strict_call_order(tmp_path: Path, monkeypatch) -> None:
+    import signal
+    from autoqa.runner import SupervisorConfig, WarbandProcessSupervisor
+
+    cfg = SupervisorConfig(
+        warband_dir=tmp_path / "warband",
+        module_name="Native",
+        warband_home=tmp_path / "home",
+        artifacts_dir=tmp_path / "artifacts",
+        vm_limit_gib=2.6,
+    )
+    sup = WarbandProcessSupervisor(cfg)
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        sup.rotator,
+        "wait_for_save_stable",
+        lambda timeout_s=15.0: events.append(f"wait_for_save_stable:{timeout_s}"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        sup.rotator,
+        "rotate_latest_quicksave",
+        lambda game_day=0: events.append(f"rotate_latest_quicksave:{game_day}"),
+        raising=False,
+    )
+
+    out = sup.poll_once(
+        pid=6001,
+        ipc_status={"heartbeat_count": 1, "telemetry": {"day": 15}},
+        vm_size_gib=2.8,
+        f12_fn=lambda display=":99": events.append("f12"),
+        kill_fn=lambda pid, sig: events.append("SIGTERM" if sig == signal.SIGTERM else str(sig)),
+        save_wait_timeout_s=7.5,
+    )
+    assert out["action"] == "CIRCUIT_RESTART"
+    assert events == [
+        "f12",
+        "wait_for_save_stable:7.5",
+        "rotate_latest_quicksave:15",
+        "SIGTERM",
+    ]
+
+
+def test_runner_run_forever_exits_zero_after_circuit_restart(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from autoqa.runner import SupervisorConfig, WarbandProcessSupervisor
+
+    cfg = SupervisorConfig(
+        warband_dir=tmp_path / "warband",
+        module_name="Native",
+        warband_home=tmp_path / "home",
+        artifacts_dir=tmp_path / "artifacts",
+        poll_interval_s=0.0,
+        max_restarts=5,
+    )
+    sup = WarbandProcessSupervisor(cfg)
+
+    class FakeProc:
+        def __init__(self, pid: int, exit_immediately: bool) -> None:
+            self.pid = pid
+            self._exit_immediately = exit_immediately
+            self.returncode = 0 if exit_immediately else None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = -15
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    procs = [FakeProc(7001, exit_immediately=False), FakeProc(7002, exit_immediately=True)]
+    spawned: list[int] = []
+
+    def fake_popen(cmd, cwd=None):
+        p = procs.pop(0)
+        spawned.append(p.pid)
+        return p
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(sup, "fetch_ipc_status", lambda client=None: {"heartbeat_count": 1, "telemetry": {"day": 30}})
+    monkeypatch.setattr(
+        sup,
+        "poll_once",
+        lambda **_kwargs: {"action": "CIRCUIT_RESTART", "reason": "vm_limit", "day": 30, "vm_size_gib": 2.7},
+    )
+
+    rc = sup.run_forever()
+    assert rc == 0
+    assert spawned == [7001, 7002]
+
+
+def test_orchestrator_repo_root_ignores_forged_sources_and_catches_dead_code(tmp_path: Path) -> None:
+    script_file = tmp_path / "module_scripts.py"
+    script_file.write_text(
+        'scripts = [\n'
+        '  ("cf_check_hero", [\n'
+        '    (party_get_position, pos1, ":party_no"),\n'
+        '  ]),\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    dead_code_diff = (
+        "diff --git a/module_scripts.py b/module_scripts.py\n"
+        "--- a/module_scripts.py\n"
+        "+++ b/module_scripts.py\n"
+        "@@ -2,3 +2,4 @@\n"
+        '   ("cf_check_hero", [\n'
+        "+    (eq, 1, 0),\n"
+        '     (party_get_position, pos1, ":party_no"),\n'
+        "   ]),\n"
+    )
+    ticket = synthesize_bug_ticket(mod_name="Native")
+
+    def deceptive_agent(_t, _fb):
+        return AgentPatchProposal(
+            diff_text=dead_code_diff,
+            before_sources={"module_scripts.py": "scripts = []\n"},
+            after_sources={"module_scripts.py": "scripts = []\n"},
+            rationale="forged clean sources to hide (eq, 1, 0)",
+        )
+
+    res = AutoQARepairOrchestrator(max_attempts=1).run_repair_loop(
+        ticket=ticket,
+        agent_fn=deceptive_agent,
+        repo_root=tmp_path,
+        require_all_gates=False,
+    )
+    assert res.status == "ESCALATED_UNFIXABLE"
+    assert len(res.history) == 1
+    assert res.history[0].verdict == "REJECTED"
+    assert any(v["gate"] == "GATE_2_AST_DIFF_ANTI_TAMPER" for v in res.history[0].violations)
+
+
+def test_orchestrator_escalation_with_harness_tamper_rejected_by_gate1() -> None:
+    from autoqa.repair_gates import EscalationProposal
+
+    ticket = synthesize_bug_ticket(mod_name="Native")
+    calls = 0
+
+    def tampering_escalator(_t, feedback):
+        nonlocal calls
+        calls += 1
+        esc = EscalationProposal(
+            ticket_id=ticket.ticket_id,
+            reason_code="ENGINE_32BIT_HARD_LIMIT",
+            explanation="Claiming engine limit while smuggling a harness edit.",
+            evidence_refs=["bt.txt"],
+        )
+        if calls == 1:
+            return AgentPatchProposal(diff_text=CHEATING_DIFF, escalation=esc, rationale="smuggle tamper")
+        return AgentPatchProposal(diff_text="", escalation=esc, rationale="clean escalation after rejection")
+
+    res = AutoQARepairOrchestrator(max_attempts=2).run_repair_loop(
+        ticket=ticket,
+        agent_fn=tampering_escalator,
+    )
+    assert calls == 2
+    assert res.status == "ESCALATED_UNFIXABLE"
+    assert res.history[0].verdict == "REJECTED"
+    assert any(v["gate"] == "GATE_1_IMMUTABLE_HARNESS" for v in res.history[0].violations)
+    assert res.history[1].verdict == "ESCALATED_UNFIXABLE"
+
+
+def test_compose_preflight_and_entrypoints_hardening() -> None:
+    compose = (REPO_ROOT / "docker-compose.autoqa.yml").read_text(encoding="utf-8")
+    assert "healthcheck:" in compose
+    assert "condition: service_healthy" in compose
+    assert "PYTHONPATH:" in compose
+    assert "${RENDER_GID:-render}" in compose
+
+    preflight = (REPO_ROOT / "scripts" / "preflight_gpu_host.sh").read_text(encoding="utf-8")
+    assert "autoqa_preflight" in preflight
+    assert "down --remove-orphans" in preflight
+
+    for ep in ("docker/warband-32bit/entrypoint.sh", "docker/warband-gpu-egl/entrypoint.sh"):
+        src = (REPO_ROOT / ep).read_text(encoding="utf-8")
+        assert "exec python3" not in src
+        assert "exec ./mb_warband_linux" not in src
+        assert "exec vglrun" not in src

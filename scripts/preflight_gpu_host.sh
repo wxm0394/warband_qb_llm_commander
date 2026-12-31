@@ -16,6 +16,12 @@ WARBAND_BASE_DIR="${WARBAND_BASE_DIR:-/opt/warband_gog_base}"
 WARBAND_CASEFOLD_MOD_DIR="${WARBAND_CASEFOLD_MOD_DIR:-/mnt/warband_casefold/mod}"
 VAAPI_DEVICE="${VAAPI_DEVICE:-/dev/dri/renderD128}"
 SKIP_CONTAINER_CHECK="${SKIP_CONTAINER_CHECK:-0}"
+PREFLIGHT_PROJECT="autoqa_preflight_$$"
+
+cleanup_preflight() {
+    docker compose -p "${PREFLIGHT_PROJECT}" -f "${REPO_ROOT}/docker-compose.autoqa.yml" --profile gpu-studio down --remove-orphans >/dev/null 2>&1 || true
+}
+trap cleanup_preflight EXIT
 
 echo "[preflight] 1/5 Checking CPU architecture..."
 ARCH="$(uname -m)"
@@ -46,8 +52,8 @@ fi
 
 if [[ "${SKIP_CONTAINER_CHECK}" != "1" ]]; then
     echo "[preflight] 5/5 Building and running --check-only gate on warband-studio-gpu..."
-    docker compose -f "${REPO_ROOT}/docker-compose.autoqa.yml" --profile gpu-studio build warband-studio-gpu
-    docker compose -f "${REPO_ROOT}/docker-compose.autoqa.yml" --profile gpu-studio run --rm warband-studio-gpu --check-only
+    docker compose -p "${PREFLIGHT_PROJECT}" -f "${REPO_ROOT}/docker-compose.autoqa.yml" --profile gpu-studio build warband-studio-gpu
+    docker compose -p "${PREFLIGHT_PROJECT}" -f "${REPO_ROOT}/docker-compose.autoqa.yml" --profile gpu-studio run --rm warband-studio-gpu --check-only
 fi
 
 echo "[preflight] PASS: Linux GPU host is ready for Stages 1-4."

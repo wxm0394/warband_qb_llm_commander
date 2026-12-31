@@ -20,7 +20,7 @@ from typing import Any, Callable
 import httpx
 
 from .memory_guard import MemoryCircuitBreaker, read_process_vmsize_gib
-from .save_rotator import SavegameRotator, send_f12_quicksave
+from .save_rotator import SavegameRotator, send_f12_quicksave, wait_for_save_stable
 from .studio_capture import MitShmCapturer
 from .watchdog import HeartbeatWatchdog, WatchdogReport
 
@@ -92,6 +92,8 @@ class WarbandProcessSupervisor:
         archive_dir = cfg.artifacts_dir / "save_snapshots" / cfg.module_name
         self.rotator = SavegameRotator(save_dir=save_dir, archive_dir=archive_dir)
         self._last_seen_day = 0
+        self._last_heartbeat_count: int = 0
+        self._last_telemetry_sig: tuple[Any, ...] | None = None
         self._started_at = clock_fn()
 
 
@@ -123,22 +125,62 @@ class WarbandProcessSupervisor:
         capture_fn: Callable[[Path], Path | None] | None = None,
         gdb_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         kill_fn: Callable[[int, int], None] = os.kill,
+        save_wait_timeout_s: float = 15.0,
     ) -> dict[str, Any]:
         """Run one supervision tick; returns action dict (`CONTINUE`, `CIRCUIT_RESTART`, `WATCHDOG_ABORT`)."""
-        if ipc_status and ipc_status.get("telemetry"):
-            day = int(ipc_status["telemetry"].get("day", self._last_seen_day))
-            self._last_seen_day = max(self._last_seen_day, day)
-            self.watchdog.record_heartbeat(self._last_seen_day)
+        if ipc_status:
+            telemetry = ipc_status.get("telemetry") or {}
+            if "heartbeat_count" in ipc_status and ipc_status["heartbeat_count"] is not None:
+                hb_count = int(ipc_status["heartbeat_count"])
+                if hb_count > self._last_heartbeat_count:
+                    self._last_heartbeat_count = hb_count
+                    if isinstance(telemetry, dict) and "day" in telemetry:
+                        day = int(telemetry.get("day", self._last_seen_day))
+                        self._last_seen_day = max(self._last_seen_day, day)
+                    self.watchdog.record_heartbeat(self._last_seen_day)
+            elif isinstance(telemetry, dict) and telemetry:
+                sig = (
+                    telemetry.get("day"),
+                    telemetry.get("state"),
+                    telemetry.get("x"),
+                    telemetry.get("y"),
+                    telemetry.get("hp"),
+                    telemetry.get("hour"),
+                )
+                if sig != self._last_telemetry_sig:
+                    self._last_telemetry_sig = sig
+                    day = int(telemetry.get("day", self._last_seen_day))
+                    self._last_seen_day = max(self._last_seen_day, day)
+                    self.watchdog.record_heartbeat(self._last_seen_day)
 
         vm = vm_size_gib if vm_size_gib is not None else read_process_vmsize_gib(pid)
         decision = self.breaker.evaluate(current_day=self._last_seen_day, vm_size_gib=vm)
         if decision.should_restart:
+            prev_mtime = (
+                self.rotator.quicksave_path.stat().st_mtime_ns
+                if self.rotator.quicksave_path.is_file()
+                else -1
+            )
             try:
                 f12_fn(display=self.cfg.display)
             except Exception:
                 pass
             try:
-                self.rotator.rotate_latest_quicksave(game_day=self._last_seen_day)
+                if hasattr(self.rotator, "wait_for_save_stable"):
+                    self.rotator.wait_for_save_stable(timeout_s=save_wait_timeout_s)
+                elif self.rotator.quicksave_path.parent.is_dir():
+                    wait_for_save_stable(
+                        self.rotator.quicksave_path,
+                        prev_mtime_ns=prev_mtime,
+                        timeout_seconds=save_wait_timeout_s,
+                    )
+            except Exception:
+                pass
+            try:
+                if hasattr(self.rotator, "rotate_latest_quicksave"):
+                    self.rotator.rotate_latest_quicksave(game_day=self._last_seen_day)
+                else:
+                    self.rotator.rotate_from_quicksave(game_day=self._last_seen_day)
             except Exception:
                 pass
             self.breaker.record_restart(self._last_seen_day)
@@ -194,6 +236,7 @@ class WarbandProcessSupervisor:
                 self._started_at = self.clock_fn()
                 self.watchdog.record_heartbeat(self._last_seen_day)
                 proc = subprocess.Popen(cmd, cwd=str(self.cfg.warband_dir))
+                forced_restart = False
                 while proc.poll() is None:
                     status = self.fetch_ipc_status(client=client)
                     outcome = self.poll_once(
@@ -202,6 +245,7 @@ class WarbandProcessSupervisor:
                         capture_fn=self._capture_screen_png,
                     )
                     if outcome["action"] in ("CIRCUIT_RESTART", "WATCHDOG_ABORT"):
+                        forced_restart = True
                         try:
                             proc.wait(timeout=10.0)
                         except subprocess.TimeoutExpired:
@@ -209,8 +253,7 @@ class WarbandProcessSupervisor:
                         break
                     time.sleep(self.cfg.poll_interval_s)
 
-                rc = proc.returncode or 0
-                if rc == 0 and restarts == 0:
+                if not forced_restart and proc.returncode == 0:
                     return 0
                 restarts += 1
         return 1

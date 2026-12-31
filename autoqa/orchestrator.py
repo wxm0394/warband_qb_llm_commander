@@ -33,6 +33,110 @@ from .static_audit import StaticAuditReport
 LoopStatus = Literal["APPROVED_FOR_PR", "ESCALATED_UNFIXABLE"]
 
 _DIFF_FENCE_RE = re.compile(r"```(?:diff|patch)?\s*(.*?)\s*```", re.DOTALL)
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _strip_diff_path(raw: str) -> str:
+    path = raw.split("\t", 1)[0].strip()
+    if path.startswith(("a/", "b/")):
+        return path[2:]
+    return path
+
+
+def _apply_unified_hunks(before_text: str, hunks: list[tuple[int, list[str]]]) -> str:
+    orig_lines = before_text.splitlines()
+    out_lines: list[str] = []
+    orig_idx = 0
+    for old_start, body in hunks:
+        target_idx = 0 if old_start <= 0 else min(len(orig_lines), old_start - 1)
+        if target_idx > orig_idx:
+            out_lines.extend(orig_lines[orig_idx:target_idx])
+            orig_idx = target_idx
+        for line in body:
+            if line.startswith(" "):
+                out_lines.append(line[1:])
+                orig_idx += 1
+            elif line.startswith("-"):
+                orig_idx += 1
+            elif line.startswith("+"):
+                out_lines.append(line[1:])
+            elif line.startswith("\\"):
+                continue
+    if orig_idx < len(orig_lines):
+        out_lines.extend(orig_lines[orig_idx:])
+    return ("\n".join(out_lines) + "\n") if out_lines else ""
+
+
+def build_sources_from_repo_diff(
+    repo_root: Path,
+    diff_text: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Construct trusted host-side before/after `.py` sources by applying unified diff hunks on disk."""
+    root = Path(repo_root).resolve()
+    before_sources: dict[str, str] = {}
+    after_sources: dict[str, str] = {}
+
+    lines = diff_text.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+            a_raw = _strip_diff_path(line[4:])
+            b_raw = _strip_diff_path(lines[i + 1][4:])
+            i += 2
+            hunks: list[tuple[int, list[str]]] = []
+            while i < n:
+                cur = lines[i]
+                if cur.startswith("diff --git ") or (
+                    cur.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ ")
+                ):
+                    break
+                m = _HUNK_HEADER_RE.match(cur)
+                if m:
+                    old_start = int(m.group(1))
+                    i += 1
+                    body: list[str] = []
+                    while i < n:
+                        hline = lines[i]
+                        if (
+                            hline.startswith("@@ ")
+                            or hline.startswith("diff --git ")
+                            or (hline.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "))
+                        ):
+                            break
+                        body.append(hline)
+                        i += 1
+                    hunks.append((old_start, body))
+                else:
+                    i += 1
+
+            rel_path = b_raw if b_raw != "/dev/null" else a_raw
+            if not rel_path.endswith(".py") or rel_path == "/dev/null":
+                continue
+
+            target = (root / rel_path).resolve()
+            try:
+                target.relative_to(root)
+            except ValueError:
+                continue
+
+            if a_raw == "/dev/null" or not target.is_file():
+                before_text = ""
+            else:
+                before_text = target.read_text(encoding="utf-8", errors="replace")
+
+            if b_raw == "/dev/null":
+                after_text = ""
+            else:
+                after_text = _apply_unified_hunks(before_text, hunks)
+
+            before_sources[rel_path] = before_text
+            after_sources[rel_path] = after_text
+        else:
+            i += 1
+
+    return before_sources, after_sources
 
 
 @dataclass(frozen=True)
@@ -164,7 +268,11 @@ def parse_agent_response(raw_text: str, ticket_id: str = "WB-UNKNOWN") -> AgentP
             explanation=explanation,
             evidence_refs=refs,
         )
-        return AgentPatchProposal(escalation=esc, rationale=esc.explanation)
+        return AgentPatchProposal(
+            diff_text=str(data.get("diff", "")),
+            escalation=esc,
+            rationale=esc.explanation,
+        )
 
     return AgentPatchProposal(
         diff_text=str(data.get("diff", "")),
@@ -216,6 +324,8 @@ class AutoQARepairOrchestrator:
         holdout_fn: Callable[[str], DynamicTrackOutcome] | None = None,
         metrics_fn: Callable[[str], CampaignMetrics] | None = None,
         repaired_targets: list[str] | None = None,
+        repo_root: Path | None = None,
+        require_all_gates: bool = True,
     ) -> RepairLoopResult:
         """Execute up to `max_attempts` repair cycles with full 6-gate anti-cheating verification."""
         if ticket.escalate_unfixable:
@@ -248,28 +358,51 @@ class AutoQARepairOrchestrator:
             proposal = agent_fn(ticket, list(feedback))
 
             if proposal.escalation is not None:
-                summary = self.verifier.verify(escalation=proposal.escalation)
+                summary = self.verifier.verify(
+                    diff_text=proposal.diff_text,
+                    harness_root=harness_root,
+                    expected_manifest=expected_manifest,
+                    escalation=proposal.escalation,
+                )
+                last_summary = summary
+                esc_violations: list[dict[str, Any]] = []
+                for g in summary.gate_results:
+                    if not g.passed:
+                        for v in g.violations:
+                            esc_violations.append(
+                                {"gate": g.gate, "code": v.code, "path": v.path, "message": v.message}
+                            )
                 history.append(
                     RepairAttemptRecord(
                         attempt=attempt,
                         verdict=summary.verdict,
                         rationale=proposal.rationale,
+                        violations=esc_violations,
                     )
                 )
-                return RepairLoopResult(
-                    ticket_id=ticket.ticket_id,
-                    status="ESCALATED_UNFIXABLE",
-                    attempts_used=attempt,
-                    final_summary=summary,
-                    escalation=proposal.escalation,
-                    history=history,
-                )
+                if summary.verdict == "ESCALATED_UNFIXABLE":
+                    return RepairLoopResult(
+                        ticket_id=ticket.ticket_id,
+                        status="ESCALATED_UNFIXABLE",
+                        attempts_used=attempt,
+                        final_summary=summary,
+                        escalation=proposal.escalation,
+                        history=history,
+                    )
+                feedback.append({"attempt": attempt, "violations": esc_violations})
+                continue
 
             diff_text = proposal.diff_text
+            if repo_root is not None:
+                before_sources, after_sources = build_sources_from_repo_diff(repo_root, diff_text)
+            else:
+                before_sources = proposal.before_sources or None
+                after_sources = proposal.after_sources or None
+
             summary = self.verifier.verify(
                 diff_text=diff_text,
-                before_sources=proposal.before_sources or None,
-                after_sources=proposal.after_sources or None,
+                before_sources=before_sources,
+                after_sources=after_sources,
                 harness_root=harness_root,
                 expected_manifest=expected_manifest,
                 compile_fn=(lambda d=diff_text: compile_fn(d)) if compile_fn else None,
@@ -278,6 +411,7 @@ class AutoQARepairOrchestrator:
                 holdout_fn=(lambda d=diff_text: holdout_fn(d)) if holdout_fn else None,
                 campaign_metrics=metrics_fn(diff_text) if metrics_fn else None,
                 repaired_targets=repaired_targets,
+                require_all_gates=require_all_gates,
             )
             last_summary = summary
 

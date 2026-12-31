@@ -14,9 +14,16 @@ services:
     entrypoint: ["python3", "-m", "autoqa.ipc_controller"]
     ports:
       - "127.0.0.1:${AUTOQA_IPC_PORT:-8090}:${AUTOQA_IPC_PORT:-8090}"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\\\"AUTOQA_IPC_PORT\\\",\\\"8090\\\")}/status', timeout=2)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     volumes:
+      - ${AUTOQA_HARNESS_DIR:-./autoqa}:/opt/autoqa_harness/autoqa:ro
       - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/var/lib/autoqa-artifacts:rw
     environment:
+      PYTHONPATH: "/opt/autoqa_harness"
       AUTOQA_IPC_HOST: "0.0.0.0"
       AUTOQA_IPC_PORT: "${AUTOQA_IPC_PORT:-8090}"
       AUTOQA_TARGET_DAYS: "${AUTOQA_TARGET_DAYS:-365}"
@@ -26,12 +33,14 @@ services:
       context: .
       dockerfile: docker/warband-32bit/Dockerfile
     depends_on:
-      - ipc-controller
+      ipc-controller:
+        condition: service_healthy
     network_mode: "service:ipc-controller"
     shm_size: "1gb"
     cap_add:
       - SYS_PTRACE
     environment:
+      PYTHONPATH: "/opt/autoqa_harness"
       WARBAND_BASE_DIR: "/opt/warband_base"
       WARBAND_MOD_DIR: "/opt/warband_mod"
       WARBAND_HOME: "/home/warband"
@@ -47,7 +56,7 @@ services:
     volumes:
       - ${WARBAND_BASE_DIR:-/opt/warband_gog_base}:/opt/warband_base:ro
       - ${WARBAND_CASEFOLD_MOD_DIR:-/mnt/warband_casefold/mod}:/opt/warband_mod:rw
-      - ${AUTOQA_HARNESS_DIR:-./autoqa}:/opt/autoqa_harness:ro
+      - ${AUTOQA_HARNESS_DIR:-./autoqa}:/opt/autoqa_harness/autoqa:ro
       - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/var/lib/autoqa-artifacts:rw
       - worker_stress_home:/home/warband:rw
 
@@ -57,17 +66,19 @@ services:
       dockerfile: docker/warband-gpu-egl/Dockerfile
     profiles: ["gpu-studio"]
     depends_on:
-      - ipc-controller
+      ipc-controller:
+        condition: service_healthy
     network_mode: "service:ipc-controller"
     shm_size: "1gb"
     cap_add:
       - SYS_PTRACE
     group_add:
-      - video
-      - render
+      - "${VIDEO_GID:-video}"
+      - "${RENDER_GID:-render}"
     devices:
       - /dev/dri:/dev/dri
     environment:
+      PYTHONPATH: "/opt/autoqa_harness"
       WARBAND_BASE_DIR: "/opt/warband_base"
       WARBAND_MOD_DIR: "/opt/warband_mod"
       WARBAND_HOME: "/home/warband"
@@ -86,7 +97,7 @@ services:
     volumes:
       - ${WARBAND_BASE_DIR:-/opt/warband_gog_base}:/opt/warband_base:ro
       - ${WARBAND_CASEFOLD_MOD_DIR:-/mnt/warband_casefold/mod}:/opt/warband_mod:rw
-      - ${AUTOQA_HARNESS_DIR:-./autoqa}:/opt/autoqa_harness:ro
+      - ${AUTOQA_HARNESS_DIR:-./autoqa}:/opt/autoqa_harness/autoqa:ro
       - ${AUTOQA_ARTIFACTS_DIR:-./artifacts}:/var/lib/autoqa-artifacts:rw
       - worker_studio_home:/home/warband:rw
 

@@ -54,7 +54,15 @@ def main(argv: list[str] | None = None) -> int:
     # run-repair-loop (End-to-end BugTicket -> Coding Agent -> Six-Gate Verifier)
     p_rl = sub.add_parser("run-repair-loop", help="Run closed-loop AI Coding Agent + Six-Gate repair cycle.")
     p_rl.add_argument("--ticket", type=Path, required=True)
-    p_rl.add_argument("--diff", type=Path, default=None, help="Offline candidate diff file (bypasses HTTP agent).")
+    p_rl.add_argument(
+        "--diff",
+        "--diff-file",
+        dest="diff",
+        type=Path,
+        default=None,
+        help="Offline candidate diff file (bypasses HTTP agent, runs Gate 1/2 precheck).",
+    )
+    p_rl.add_argument("--repo-root", type=Path, default=None, help="Repository root for host-side diff source audit.")
     p_rl.add_argument("--agent-base-url", default="")
     p_rl.add_argument("--agent-api-key", default="")
     p_rl.add_argument("--agent-model", default="gpt-4o-mini")
@@ -119,12 +127,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.diff is not None:
             diff_text = args.diff.read_text(encoding="utf-8", errors="replace")
             agent_fn = lambda _t, _fb: AgentPatchProposal(diff_text=diff_text, rationale="cli-diff")
+            res = orch.run_repair_loop(
+                ticket=ticket,
+                agent_fn=agent_fn,
+                repo_root=args.repo_root,
+                require_all_gates=False,
+            )
+            payload = res.to_dict()
+            payload["precheck_only"] = True
+            if res.status == "APPROVED_FOR_PR":
+                payload["status"] = "PRECHECK_PASSED"
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+                return 0
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 1
         elif args.agent_base_url:
             client = CodingAgentClient(args.agent_base_url, args.agent_api_key, args.agent_model)
             agent_fn = client.propose_patch
         else:
             raise SystemExit("Either --diff or --agent-base-url must be provided.")
-        res = orch.run_repair_loop(ticket=ticket, agent_fn=agent_fn)
+        res = orch.run_repair_loop(ticket=ticket, agent_fn=agent_fn, repo_root=args.repo_root)
         print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
         return 0 if res.status == "APPROVED_FOR_PR" else 1
 
