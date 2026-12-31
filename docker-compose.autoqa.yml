@@ -32,6 +32,7 @@ services:
     build:
       context: .
       dockerfile: docker/warband-32bit/Dockerfile
+    profiles: ["stress"]
     depends_on:
       ipc-controller:
         condition: service_healthy
