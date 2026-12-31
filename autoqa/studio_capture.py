@@ -10,6 +10,7 @@ Implements Blueprint Sections 5.2 & 6.2:
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -74,7 +75,12 @@ class MitShmCapturer:
         if self._grab_fn is not None:
             return self._grab_fn(reg)
 
-        import mss  # Lazy import so offline CI does not require X11 display
+        try:
+            import mss  # Lazy import so offline CI does not require X11 display
+        except ImportError as exc:
+            raise RuntimeError(
+                "python-mss is required for X11 MIT-SHM capture; install optional dependency `pip install .[vision]` or `pip install mss`."
+            ) from exc
 
         monitor = {"left": reg.left, "top": reg.top, "width": reg.width, "height": reg.height}
         with mss.mss(display=self.display) as sct:
@@ -128,11 +134,17 @@ def capture_4view_studio_sequence(
     trigger_view_fn: Callable[[int], Any],
     out_dir: Path,
     asset_id: str,
+    wait_ready_fn: Callable[[int], None] | None = None,
+    settle_seconds: float = 0.0,
 ) -> tuple[dict[str, np.ndarray], Path]:
     """Drive `mt_autotest_studio` through views 0..3, capture frames, and emit 2x2 contact sheet."""
     captured: dict[str, np.ndarray] = {}
     for idx, view_name in enumerate(STUDIO_VIEWS):
         trigger_view_fn(idx)
+        if wait_ready_fn is not None:
+            wait_ready_fn(idx)
+        if settle_seconds > 0:
+            time.sleep(settle_seconds)
         captured[view_name] = capturer.grab_rgb()
     sheet_path = out_dir / f"{asset_id}_4view.png"
     compose_4view_contact_sheet(captured, sheet_path, asset_label=asset_id)

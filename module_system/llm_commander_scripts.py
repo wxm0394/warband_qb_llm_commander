@@ -1,4 +1,7 @@
-"""Module System script skeletons for Warband Quick Battle LLM Commander.
+"""DEPRECATED: Legacy Module System script skeletons for Warband Quick Battle LLM Commander.
+
+Use `module_system/plugin_llm_commander.py` instead for the maintained, compilable
+W.R.E.C.K. plugin implementation.
 
 Native-only operations used:
 - send_message_to_url (mode 0 = integer register response)
@@ -9,25 +12,48 @@ Native-only operations used:
 
 from __future__ import annotations
 
-from llm_commander_constants import (
-    LLM_CMD_ADVANCE,
-    LLM_CMD_CHARGE,
-    LLM_CMD_FALL_BACK,
-    LLM_CMD_FLANK_LEFT,
-    LLM_CMD_FLANK_RIGHT,
-    LLM_CMD_FORM_SQUARE,
-    LLM_CMD_HOLD,
-    LLM_CMD_SCREEN,
-    LLM_CMD_STAND_GROUND,
-    LLM_CMD_VOLLEY_LINE,
-    LLM_DIV_ARTILLERY,
-    LLM_DIV_CAVALRY,
-    LLM_DIV_INFANTRY,
-    LLM_DIV_SKIRMISHERS,
-    LLM_ENABLE_WSE2_HOOKS,
-    LLM_GATEWAY_URL,
-    LLM_PROTOCOL_VERSION,
-)
+try:
+    from .llm_commander_constants import (
+        LLM_CMD_ADVANCE,
+        LLM_CMD_CHARGE,
+        LLM_CMD_FALL_BACK,
+        LLM_CMD_FLANK_LEFT,
+        LLM_CMD_FLANK_RIGHT,
+        LLM_CMD_FORM_SQUARE,
+        LLM_CMD_HOLD,
+        LLM_CMD_SCREEN,
+        LLM_CMD_STAND_GROUND,
+        LLM_CMD_VOLLEY_LINE,
+        LLM_ENABLE_WSE2_HOOKS,
+        LLM_FIXED_POINT_MULTIPLIER,
+        LLM_GATEWAY_URL,
+        LLM_NATIVE_GRC_ARTILLERY,
+        LLM_NATIVE_GRC_CAVALRY,
+        LLM_NATIVE_GRC_INFANTRY,
+        LLM_NATIVE_GRC_SKIRMISHERS,
+        LLM_PROTOCOL_VERSION,
+    )
+except ImportError:
+    from llm_commander_constants import (
+        LLM_CMD_ADVANCE,
+        LLM_CMD_CHARGE,
+        LLM_CMD_FALL_BACK,
+        LLM_CMD_FLANK_LEFT,
+        LLM_CMD_FLANK_RIGHT,
+        LLM_CMD_FORM_SQUARE,
+        LLM_CMD_HOLD,
+        LLM_CMD_SCREEN,
+        LLM_CMD_STAND_GROUND,
+        LLM_CMD_VOLLEY_LINE,
+        LLM_ENABLE_WSE2_HOOKS,
+        LLM_FIXED_POINT_MULTIPLIER,
+        LLM_GATEWAY_URL,
+        LLM_NATIVE_GRC_ARTILLERY,
+        LLM_NATIVE_GRC_CAVALRY,
+        LLM_NATIVE_GRC_INFANTRY,
+        LLM_NATIVE_GRC_SKIRMISHERS,
+        LLM_PROTOCOL_VERSION,
+    )
 
 # Symbolic tuple definitions mirroring Warband module_scripts.py conventions.
 LLM_COMMANDER_SCRIPTS = [
@@ -52,12 +78,12 @@ LLM_COMMANDER_SCRIPTS = [
             ("store_script_param", ":num_strings", 2),
             ("eq", ":num_integers", 15),
             ("eq", "reg0", LLM_PROTOCOL_VERSION),
-            ("assign", "$g_llm_last_seq", "reg1"),
+            ("assign", "$g_llm_applied_seq", "reg1"),
             ("assign", "$g_llm_last_src", "reg2"),
-            ("call_script", "script_llm_apply_division_order", "$g_llm_ai_team", LLM_DIV_INFANTRY, "reg3", "reg4", "reg5"),
-            ("call_script", "script_llm_apply_division_order", "$g_llm_ai_team", LLM_DIV_CAVALRY, "reg6", "reg7", "reg8"),
-            ("call_script", "script_llm_apply_division_order", "$g_llm_ai_team", LLM_DIV_SKIRMISHERS, "reg9", "reg10", "reg11"),
-            ("call_script", "script_llm_apply_division_order", "$g_llm_ai_team", LLM_DIV_ARTILLERY, "reg12", "reg13", "reg14"),
+            ("call_script", "script_llm_apply_division_order", "$g_llm_ai_team", LLM_NATIVE_GRC_INFANTRY, "reg3", "reg4", "reg5"),
+            ("call_script", "script_llm_apply_division_order", "$g_llm_ai_team", LLM_NATIVE_GRC_CAVALRY, "reg6", "reg7", "reg8"),
+            ("call_script", "script_llm_apply_division_order", "$g_llm_ai_team", LLM_NATIVE_GRC_SKIRMISHERS, "reg9", "reg10", "reg11"),
+            ("call_script", "script_llm_apply_division_order", "$g_llm_ai_team", LLM_NATIVE_GRC_ARTILLERY, "reg12", "reg13", "reg14"),
         ],
     ),
     (
@@ -68,10 +94,14 @@ LLM_COMMANDER_SCRIPTS = [
             ("store_script_param", ":cmd", 3),
             ("store_script_param", ":target_x", 4),
             ("store_script_param", ":target_y", 5),
-            # Convert integer meters (target_x, target_y) into scene pos1
+            # Convert integer meters (target_x, target_y) into fixed-point cm scene pos1
+            ("set_fixed_point_multiplier", LLM_FIXED_POINT_MULTIPLIER),
+            ("val_mul", ":target_x", 100),
+            ("val_mul", ":target_y", 100),
             ("init_position", "pos1"),
             ("position_set_x", "pos1", ":target_x"),
             ("position_set_y", "pos1", ":target_y"),
+            ("position_set_z_to_ground_level", "pos1"),
             # Dispatch using Native team_give_order / team_set_order_position
             ("try_begin",),
             ("eq", ":cmd", LLM_CMD_CHARGE),

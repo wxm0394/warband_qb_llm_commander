@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,10 @@ from typing import Any, Callable
 
 import httpx
 import numpy as np
+
+from .studio_capture import STUDIO_VIEWS
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -109,7 +114,16 @@ def analyze_frame_pixels(
         )
 
     # 4. Yellow mosaic block corruption (native Linux font.dds SOIL load failure)
-    yellow_mask = (f_rgb[:, :, 0] > 200.0) & (f_rgb[:, :, 1] > 180.0) & (f_rgb[:, :, 2] < 60.0)
+    # Require bright pure yellow with high saturation so desert/wheat warm tones do not false-positive.
+    max_c = np.max(f_rgb, axis=2)
+    min_c = np.min(f_rgb, axis=2)
+    sat = np.where(max_c > 0.0, (max_c - min_c) / np.maximum(max_c, 1e-6), 0.0)
+    yellow_mask = (
+        (f_rgb[:, :, 0] >= 220.0)
+        & (f_rgb[:, :, 1] >= 210.0)
+        & (f_rgb[:, :, 2] <= 60.0)
+        & (sat >= 0.70)
+    )
     yellow_ratio = float(np.mean(yellow_mask))
     if yellow_ratio > 0.08:
         findings.append(
@@ -152,10 +166,32 @@ def extract_red_text_mask(rgb: np.ndarray) -> np.ndarray:
 
 
 def _default_tesseract_ocr(img_arr: np.ndarray) -> str:
-    import pytesseract
-    from PIL import Image
+    try:
+        import pytesseract
+        from PIL import Image
+    except ImportError as exc:
+        logger.warning(
+            "OCR skipped: pytesseract or Pillow is not installed (%s). Install optional extra `.[vision]`.",
+            exc,
+        )
+        return ""
 
-    return str(pytesseract.image_to_string(Image.fromarray(img_arr), lang="eng"))
+    if img_arr.ndim == 2:
+        # Invert binary red_mask (black text on white background) and 2x nearest-neighbor upscale for Tesseract
+        prepared = (255 - img_arr).astype(np.uint8)
+        pil_img = Image.fromarray(prepared)
+        pil_img = pil_img.resize((pil_img.width * 2, pil_img.height * 2), Image.Resampling.NEAREST)
+    else:
+        pil_img = Image.fromarray(img_arr)
+
+    try:
+        return str(pytesseract.image_to_string(pil_img, lang="eng"))
+    except (FileNotFoundError, pytesseract.TesseractNotFoundError) as exc:
+        logger.warning(
+            "OCR skipped: tesseract binary not found (%s). Install system package `tesseract-ocr`.",
+            exc,
+        )
+        return ""
 
 
 def run_hud_ocr_check(
@@ -213,18 +249,72 @@ def run_hud_ocr_check(
 # Stage 3: VLM Candidate Verifier with >= 2 Multi-View Consensus Gate
 # ---------------------------------------------------------------------------
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_VALID_STUDIO_VIEWS = set(STUDIO_VIEWS)
+
+
+def _extract_first_json_object(text: str) -> dict[str, Any] | None:
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    m = _JSON_FENCE_RE.search(cleaned)
+    candidates = [m.group(1), cleaned] if m else [cleaned]
+
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        for idx, ch in enumerate(cand):
+            if ch != "{":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(cand, idx)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    return None
 
 
 def parse_vlm_defects_response(raw_text: str) -> list[VisualFinding]:
-    """Parse VLM JSON defect list and enforce >= 2 views consensus for HIGH_CONFIDENCE."""
-    m = _JSON_FENCE_RE.search(raw_text)
-    payload_str = m.group(1) if m else raw_text.strip()
-    data = json.loads(payload_str)
+    """Parse VLM JSON defect list and enforce >= 2 distinct studio views consensus for HIGH_CONFIDENCE."""
+    data = _extract_first_json_object(raw_text)
+    if data is None:
+        return [
+            VisualFinding(
+                stage=3,
+                code="VLM_PARSE_ERROR",
+                severity="CANDIDATE_LOW_CONFIDENCE",
+                message="Failed to parse VLM JSON response; degraded to low-confidence warning.",
+                metrics={"raw_excerpt": raw_text.strip()[:200]},
+            )
+        ]
+
+    raw_defects = data.get("defects", [])
+    if not isinstance(raw_defects, list):
+        return [
+            VisualFinding(
+                stage=3,
+                code="VLM_PARSE_ERROR",
+                severity="CANDIDATE_LOW_CONFIDENCE",
+                message="VLM JSON 'defects' field is not a list; degraded to low-confidence warning.",
+                metrics={"raw_excerpt": raw_text.strip()[:200]},
+            )
+        ]
+
     findings: list[VisualFinding] = []
-    for item in data.get("defects", []):
+    for item in raw_defects:
+        if not isinstance(item, dict):
+            continue
         defect_type = str(item.get("type", "VISUAL_DEFECT")).upper()
         views = item.get("confirmed_views", [])
-        view_count = len(views) if isinstance(views, list) else int(views or 0)
+        if isinstance(views, list):
+            distinct_views = {str(v).strip().lower() for v in views} & _VALID_STUDIO_VIEWS
+        else:
+            distinct_views = set()
+        view_count = len(distinct_views)
         severity = "HIGH_CONFIDENCE" if view_count >= 2 else "CANDIDATE_LOW_CONFIDENCE"
         findings.append(
             VisualFinding(
@@ -232,7 +322,7 @@ def parse_vlm_defects_response(raw_text: str) -> list[VisualFinding]:
                 code=f"VLM_{defect_type}",
                 severity=severity,
                 message=str(item.get("description", defect_type)),
-                metrics={"confirmed_views": views, "view_count": view_count},
+                metrics={"confirmed_views": sorted(distinct_views), "view_count": view_count},
             )
         )
     return findings

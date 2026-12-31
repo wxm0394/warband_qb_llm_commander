@@ -26,13 +26,27 @@ class SchedulerStats:
 class LatestWinsScheduler:
     """Returns immediately on game ticks and updates cached orders from the newest seq only."""
 
-    def __init__(self, llm_client: CommanderLLMClient | None = None) -> None:
+    def __init__(
+        self,
+        llm_client: CommanderLLMClient | None = None,
+        max_cache_age_ticks: int = 5,
+    ) -> None:
         self._llm_client = llm_client
+        self._max_cache_age_ticks = max_cache_age_ticks
         self._cached: CommanderDecision | None = None
         self._latest_seq: int = -1
         self._pending_state: BattleState | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._stats = SchedulerStats()
+
+    def _reset_if_new_battle(self, seq: int) -> None:
+        if seq <= 1 and self._latest_seq > 1:
+            self._latest_seq = -1
+            self._cached = None
+            self._pending_state = None
+            if self._worker_task is not None and not self._worker_task.done():
+                self._worker_task.cancel()
+            self._worker_task = None
 
     def stats(self) -> SchedulerStats:
         return SchedulerStats(
@@ -45,7 +59,10 @@ class LatestWinsScheduler:
         )
 
     def _current_response(self, state: BattleState) -> CommanderDecision:
-        if self._cached is not None:
+        if (
+            self._cached is not None
+            and 0 <= (state.seq - self._cached.seq) <= self._max_cache_age_ticks
+        ):
             return self._cached.model_copy(
                 update={
                     "seq": state.seq,
@@ -56,6 +73,7 @@ class LatestWinsScheduler:
 
     def submit_and_get(self, state: BattleState) -> CommanderDecision:
         """Non-blocking path: schedule latest state if newer, return cached or fallback immediately."""
+        self._reset_if_new_battle(state.seq)
         if state.seq >= self._latest_seq:
             self._latest_seq = state.seq
             if self._llm_client is not None:
@@ -65,6 +83,7 @@ class LatestWinsScheduler:
 
     async def decide_sync(self, state: BattleState) -> CommanderDecision:
         """Optional synchronous debug path (sync=1) awaiting the LLM with fallback on error."""
+        self._reset_if_new_battle(state.seq)
         if state.seq >= self._latest_seq:
             self._latest_seq = state.seq
         if self._llm_client is None:
@@ -111,3 +130,13 @@ class LatestWinsScheduler:
     async def wait_idle(self) -> None:
         if self._worker_task is not None and not self._worker_task.done():
             await self._worker_task
+
+    async def close(self) -> None:
+        self._pending_state = None
+        if self._worker_task is not None and not self._worker_task.done():
+            self._worker_task.cancel()
+            try:
+                await self._worker_task
+            except asyncio.CancelledError:
+                pass
+        self._worker_task = None

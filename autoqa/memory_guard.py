@@ -36,10 +36,14 @@ def parse_vmsize_kb(status_text: str) -> int | None:
 
 def read_process_vmsize_gib(pid: int, proc_root: Path = Path("/proc")) -> float | None:
     """Read live `VmSize` in GiB for `pid` from `/proc/<pid>/status`."""
-    status_path = proc_root / str(pid) / "status"
-    if not status_path.is_file():
+    if pid <= 0:
         return None
-    kb = parse_vmsize_kb(status_path.read_text(encoding="utf-8", errors="replace"))
+    status_path = proc_root / str(pid) / "status"
+    try:
+        text = status_path.read_text(encoding="utf-8", errors="ignore")
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+    kb = parse_vmsize_kb(text)
     if kb is None:
         return None
     return kb / (1024.0 * 1024.0)

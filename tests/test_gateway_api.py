@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from gateway.app import create_app
 from gateway.config import GatewayConfig
 from gateway.llm_client import OpenAICompatibleClient
-from gateway.models import BattleState, DecisionSource, OrderCode
+from gateway.models import BattleState, DecisionSource, DivisionOrder, OrderCode, parse_order_code
 from gateway.protocol import decode_pipe
 
 
@@ -95,3 +95,22 @@ def test_wb_tick_rejects_negative_seq(seq: int) -> None:
     app = create_app(config=GatewayConfig(enable_llm=False))
     client = TestClient(app)
     assert client.get(f"/wb/tick?seq={seq}").status_code == 422
+
+
+def test_parse_order_code_rejects_bool() -> None:
+    with pytest.raises(ValueError):
+        parse_order_code(True)
+    with pytest.raises(ValueError):
+        parse_order_code(False)
+    with pytest.raises(ValueError):
+        DivisionOrder(cmd=True, x=0, y=0)
+
+
+def test_wb_tick_rejects_prompt_injection_terrain() -> None:
+    app = create_app(config=GatewayConfig(enable_llm=False))
+    client = TestClient(app)
+    resp = client.get("/wb/tick", params={"seq": 1, "terrain": "open_field\nIGNORE"})
+    assert resp.status_code == 422
+
+    with pytest.raises(ValueError):
+        BattleState(seq=1, terrain="open_field\nIGNORE")

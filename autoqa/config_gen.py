@@ -9,6 +9,7 @@ Writes the three plain-text control files under `$HOME/.mbwarband/`:
 from __future__ import annotations
 
 import argparse
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -18,6 +19,7 @@ ProfileName = Literal["logic_stress", "studio_visual"]
 MIN_WIDTH = 640
 MIN_HEIGHT = 480
 MAX_SAFE_FRAMERATE = 120
+_LANG_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
 
 
 @dataclass(frozen=True)
@@ -32,11 +34,16 @@ class SilentLaunchConfig:
 
     def validate(self) -> None:
         cleaned = self.module_name.strip()
-        if not cleaned or any(ch in cleaned for ch in ('"', "'", "\n", "\r", "/", "\\")):
+        if (
+            not cleaned
+            or cleaned in (".", "..")
+            or any(ch in cleaned for ch in ('"', "'", "\n", "\r", "/", "\\"))
+        ):
             raise ValueError(
                 f"Invalid module_name {self.module_name!r}: must be a bare single-line directory name under Modules/."
             )
-        if not self.language.strip() or len(self.language.strip()) > 8:
+        lang = self.language.strip()
+        if "\n" in self.language or "\r" in self.language or not _LANG_CODE_RE.fullmatch(lang):
             raise ValueError(f"Invalid language code: {self.language!r}")
         if self.profile not in ("logic_stress", "studio_visual"):
             raise ValueError(f"Unsupported profile: {self.profile!r}")

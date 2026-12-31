@@ -66,6 +66,19 @@ scripts = [
         "llm_collect_and_request_tick",
         [
             (set_fixed_point_multiplier, LLM_FIXED_POINT_MULTIPLIER),
+            (try_begin),
+                (eq, "$g_llm_ai_team_detected", 0),
+                (get_player_agent_no, ":player_agent"),
+                (agent_is_active, ":player_agent"),
+                (agent_get_team, ":player_team", ":player_agent"),
+                (try_begin),
+                    (eq, ":player_team", 1),
+                    (assign, "$g_llm_ai_team", 0),
+                (else_try),
+                    (assign, "$g_llm_ai_team", 1),
+                (try_end),
+                (assign, "$g_llm_ai_team_detected", 1),
+            (try_end),
             (assign, ":ai_team", "$g_llm_ai_team"),
             # Friendly (AI) counters & centroid accumulators (in integer meters)
             (assign, ":ai_total", 0),
@@ -348,11 +361,11 @@ scripts = [
             (else_try),
                 (eq, ":cmd", LLM_CMD_ADVANCE),
                 (team_set_order_position, ":team", ":division", pos96),
-                (team_give_order, ":team", ":division", mordr_advance),
+                (team_give_order, ":team", ":division", mordr_hold),
             (else_try),
                 (eq, ":cmd", LLM_CMD_FALL_BACK),
                 (team_set_order_position, ":team", ":division", pos96),
-                (team_give_order, ":team", ":division", mordr_fall_back),
+                (team_give_order, ":team", ":division", mordr_hold),
             (else_try),
                 (eq, ":cmd", LLM_CMD_STAND_GROUND),
                 (team_give_order, ":team", ":division", mordr_stand_ground),
@@ -369,6 +382,7 @@ scripts = [
             (else_try),
                 (eq, ":cmd", LLM_CMD_SCREEN),
                 (team_set_order_position, ":team", ":division", pos96),
+                (team_give_order, ":team", ":division", mordr_hold),
                 (team_give_order, ":team", ":division", mordr_spread_out),
             (else_try),
                 (this_or_next | eq, ":cmd", LLM_CMD_FLANK_LEFT),
@@ -398,7 +412,7 @@ def _build_url_response_prefix(existing_body):
             (eq, ":llm_num_integers", LLM_PROTOCOL_FIELD_COUNT),
             (eq, ":llm_num_strings", 0),
             (eq, reg0, LLM_PROTOCOL_VERSION),
-            (ge, reg1, "$g_llm_applied_seq"),
+            (gt, reg1, "$g_llm_applied_seq"),
             (ge, reg2, 0),
             (le, reg2, 2),
             # Snapshot reg0..reg14 -> reg96..reg110 immediately before any call_script
@@ -420,8 +434,8 @@ def _build_url_response_prefix(existing_body):
             (call_script, "script_llm_dispatch_url_response"),
     ]
     if existing_body:
-        return prefix + [(else_try)] + list(existing_body) + [(try_end)]
-    return prefix + [(try_end)]
+        return prefix + [(else_try,)] + list(existing_body) + [(try_end,)]
+    return prefix + [(try_end,)]
 
 
 def _build_qb_triggers():
@@ -437,6 +451,7 @@ def _build_qb_triggers():
                 (assign, "$g_llm_last_seq", 0),
                 (assign, "$g_llm_applied_seq", 0),
                 (assign, "$g_llm_ai_team", 1),
+                (assign, "$g_llm_ai_team_detected", 0),
                 (assign, "$g_llm_ai_initial_count", 0),
                 (assign, "$g_llm_native_tactic_suppressed", 1),
             ],

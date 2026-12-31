@@ -70,3 +70,33 @@ def test_parse_llm_decision_rejects_invalid_output() -> None:
 
     with pytest.raises(ValueError, match="Missing or invalid division object"):
         parse_llm_decision('{"d0": {"cmd": "HOLD", "x": 0, "y": 0}}', seq=1)
+
+
+def test_fallback_skirmishers_retreat_north_when_enemy_is_south() -> None:
+    state = BattleState(
+        seq=6,
+        e_cav_n=20,
+        e_cav_dist=25,
+        ai_x=0,
+        ai_y=100,
+        enemy_x=0,
+        enemy_y=20,
+    )
+    decision = decide_fallback(state)
+    assert decision.d2.cmd == OrderCode.FALL_BACK
+    assert decision.d2.y == 110
+
+
+def test_parse_llm_decision_strips_think_block_and_finds_json() -> None:
+    raw = (
+        '<think>{"bad": 1} considering cavalry threat</think> '
+        '{"d0": {"cmd": "FORM_SQUARE", "x": 0, "y": 0}, '
+        '"d1": {"cmd": "CHARGE", "x": 10, "y": 20}, '
+        '"d2": {"cmd": "SCREEN", "x": 0, "y": 15}, '
+        '"d3": {"cmd": "HOLD", "x": 0, "y": -20}}'
+    )
+    decision = parse_llm_decision(raw, seq=7)
+    assert decision.seq == 7
+    assert decision.source == DecisionSource.LLM_LIVE
+    assert decision.d0.cmd == OrderCode.FORM_SQUARE
+    assert decision.d1.cmd == OrderCode.CHARGE

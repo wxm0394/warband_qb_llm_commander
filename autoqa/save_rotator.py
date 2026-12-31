@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,12 +33,32 @@ class RotationResult:
 
 
 def atomic_copy(src: Path, dst: Path) -> Path:
-    """Copy `src` to `dst` via temporary file + `os.replace` to prevent torn saves."""
+    """Copy `src` to `dst` via unique temp file + fsync + `os.replace` to prevent torn saves."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".tmp")
-    shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
-    return dst
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dst.parent,
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            with src.open("rb") as src_file:
+                shutil.copyfileobj(src_file, tmp_file)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        shutil.copystat(src, tmp_path)
+        os.replace(tmp_path, dst)
+        return dst
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def wait_for_save_stable(
@@ -72,6 +93,17 @@ def wait_for_save_stable(
     raise TimeoutError(f"Timed out waiting for {save_path} to stabilize within {timeout_seconds}s")
 
 
+def _run_xdotool(
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    cmd: list[str],
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return runner(cmd, env=env, check=True, capture_output=True, text=True, timeout=10)
+    except TypeError:
+        return runner(cmd, env=env, check=True, capture_output=True, text=True)
+
+
 def send_f12_quicksave(
     display: str,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -79,7 +111,24 @@ def send_f12_quicksave(
     """Inject F12 quicksave key into the worker's isolated Xvfb display via xdotool."""
     env = dict(os.environ)
     env["DISPLAY"] = display
-    runner(["xdotool", "key", "F12"], env=env, check=True, capture_output=True, text=True)
+    focused_cmd = [
+        "xdotool",
+        "search",
+        "--onlyvisible",
+        "--name",
+        "Mount&Blade",
+        "windowactivate",
+        "--sync",
+        "key",
+        "--clearmodifiers",
+        "F12",
+    ]
+    try:
+        res = _run_xdotool(runner, focused_cmd, env)
+        if getattr(res, "returncode", 0) != 0:
+            _run_xdotool(runner, ["xdotool", "key", "F12"], env)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        _run_xdotool(runner, ["xdotool", "key", "F12"], env)
 
 
 class SavegameRotator:
@@ -96,7 +145,59 @@ class SavegameRotator:
         self.ring_dir = self.archive_dir / "ring"
         self.milestones_dir = self.archive_dir / "milestones"
         self.milestone_days = set(milestone_days)
-        self._next_slot = 0
+        self._cursor_path = self.ring_dir / ".slot_cursor"
+        self._next_slot = self._load_next_slot()
+
+    def _load_next_slot(self) -> int:
+        if self._cursor_path.is_file():
+            try:
+                raw = self._cursor_path.read_text(encoding="utf-8").strip()
+                parsed = int(raw)
+                if parsed >= 0:
+                    return parsed % RING_SLOT_COUNT
+            except (ValueError, OSError):
+                pass
+
+        latest_slot: int | None = None
+        latest_mtime_ns = -1
+        for idx in range(RING_SLOT_COUNT):
+            candidate = self.ring_dir / f"sg{idx:02d}.sav"
+            if candidate.is_file():
+                try:
+                    mtime_ns = candidate.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if mtime_ns >= latest_mtime_ns:
+                    latest_mtime_ns = mtime_ns
+                    latest_slot = idx
+        if latest_slot is not None:
+            return (latest_slot + 1) % RING_SLOT_COUNT
+        return 0
+
+    def _save_next_slot(self) -> None:
+        self.ring_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.ring_dir,
+                prefix=".slot_cursor.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(f"{self._next_slot % RING_SLOT_COUNT}\n")
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, self._cursor_path)
+        except BaseException:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     @property
     def quicksave_path(self) -> Path:
@@ -109,9 +210,10 @@ class SavegameRotator:
             raise FileNotFoundError(f"Missing or empty quicksave: {src}")
 
         slot_idx = self._next_slot % RING_SLOT_COUNT
-        self._next_slot += 1
-
         ring_dst = atomic_copy(src, self.ring_dir / f"sg{slot_idx:02d}.sav")
+        self._next_slot = (slot_idx + 1) % RING_SLOT_COUNT
+        self._save_next_slot()
+
         milestone_dst: Path | None = None
         if game_day in self.milestone_days:
             milestone_dst = atomic_copy(src, self.milestones_dir / f"day_{game_day:03d}.sav")

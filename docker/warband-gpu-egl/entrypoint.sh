@@ -28,6 +28,16 @@ if [[ -f "${WARBAND_DIR}/libSDL2-2.0.so.0" ]]; then
     mv -f "${WARBAND_DIR}/libSDL2-2.0.so.0" "${WARBAND_DIR}/libSDL2-2.0.so.0.bundled.disabled" || true
 fi
 
+# Ensure libGLEW.so.1.10 / libGLEW.so.2.1 symlink fallback if game dir lacks bundled GLEW
+SYS_GLEW="$(ls /usr/lib/i386-linux-gnu/libGLEW.so.* 2>/dev/null | head -n 1 || true)"
+if [[ -n "${SYS_GLEW}" ]]; then
+    for soname in libGLEW.so.1.10 libGLEW.so.2.1; do
+        if [[ ! -e "${WARBAND_DIR}/${soname}" ]]; then
+            ln -sf "${SYS_GLEW}" "${WARBAND_DIR}/${soname}" 2>/dev/null || true
+        fi
+    done
+fi
+
 # Generate studio_visual silent config (texture_detail=100, ambient shadows enabled)
 python3 -m autoqa.config_gen \
     --home-dir "${WARBAND_HOME}" \
@@ -65,12 +75,31 @@ fi
 export DISPLAY=":${DISPLAY_NUM}"
 Xvfb "${DISPLAY}" -screen 0 1280x720x24 -nolisten tcp &
 XVFB_PID=$!
-
 FFMPEG_PID=""
-cleanup() {
-    [[ -n "${FFMPEG_PID}" ]] && kill "${FFMPEG_PID}" 2>/dev/null || true
-    kill "${XVFB_PID}" 2>/dev/null || true
+APP_PID=""
+
+forward_sig() {
+    if [[ -n "${APP_PID}" ]]; then
+        kill -TERM "${APP_PID}" 2>/dev/null || true
+    fi
 }
+
+cleanup() {
+    if [[ -n "${APP_PID}" ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+        kill -TERM "${APP_PID}" 2>/dev/null || true
+        wait "${APP_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${FFMPEG_PID}" ]] && kill -0 "${FFMPEG_PID}" 2>/dev/null; then
+        kill -INT "${FFMPEG_PID}" 2>/dev/null || true
+        wait "${FFMPEG_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${XVFB_PID}" ]]; then
+        kill -TERM "${XVFB_PID}" 2>/dev/null || true
+        wait "${XVFB_PID}" 2>/dev/null || true
+    fi
+}
+
+trap forward_sig INT TERM
 trap cleanup EXIT
 
 sleep 1
@@ -79,13 +108,23 @@ if [[ "${AUTOQA_RECORD_VIDEO}" == "1" ]]; then
     if [[ -e "${VAAPI_DEVICE}" ]]; then
         ffmpeg -y -f x11grab -framerate 30 -video_size 1280x720 -i "${DISPLAY}.0" \
             -vaapi_device "${VAAPI_DEVICE}" -vf "format=nv12,hwupload" -c:v h264_vaapi \
+            -movflags +frag_keyframe+empty_moov \
             "${RECORD_OUT}" >/dev/null 2>&1 &
     else
         ffmpeg -y -f x11grab -framerate 30 -video_size 1280x720 -i "${DISPLAY}.0" \
-            -c:v libx264 -preset ultrafast "${RECORD_OUT}" >/dev/null 2>&1 &
+            -c:v libx264 -preset ultrafast \
+            -movflags +frag_keyframe+empty_moov \
+            "${RECORD_OUT}" >/dev/null 2>&1 &
     fi
     FFMPEG_PID=$!
 fi
 
 cd "${WARBAND_DIR}"
-exec vglrun -d "${VGL_DISPLAY}" ./mb_warband_linux
+vglrun -d "${VGL_DISPLAY}" ./mb_warband_linux &
+APP_PID=$!
+
+set +e
+wait "${APP_PID}"
+RC=$?
+set -e
+exit "${RC}"

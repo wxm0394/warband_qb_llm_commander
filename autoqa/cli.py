@@ -92,9 +92,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "verify-patch":
         diff_text = args.diff.read_text(encoding="utf-8", errors="replace")
-        summary = SixGatePatchVerifier().verify(diff_text=diff_text)
-        print(json.dumps(summary.to_dict(), indent=2, ensure_ascii=False))
-        return 0 if summary.verdict == "APPROVED_FOR_PR" else 1
+        summary = SixGatePatchVerifier().verify(diff_text=diff_text, require_all_gates=False)
+        payload = summary.to_dict()
+        payload["full_approval_required"] = True
+        if summary.verdict == "APPROVED_FOR_PR":
+            payload["verdict"] = "PRECHECK_PASSED"
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1
 
     return 2
 

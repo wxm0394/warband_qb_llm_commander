@@ -30,6 +30,8 @@ ORDER_NAME_MAP: dict[str, OrderCode] = {member.name: member for member in OrderC
 
 
 def parse_order_code(value: int | str) -> OrderCode:
+    if isinstance(value, bool):
+        raise ValueError(f"Boolean is not a valid order code: {value!r}")
     if isinstance(value, OrderCode):
         return value
     if isinstance(value, int):
@@ -85,4 +87,4 @@ class BattleState(BaseModel):
     ai_y: int = Field(default=0, ge=-500, le=500)
     enemy_x: int = Field(default=0, ge=-500, le=500)
     enemy_y: int = Field(default=150, ge=-500, le=500)
-    terrain: str = "open_field"
+    terrain: str = Field(default="open_field", max_length=32, pattern=r"^[a-zA-Z0-9_-]+$")

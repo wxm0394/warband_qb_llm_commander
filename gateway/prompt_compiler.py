@@ -40,13 +40,23 @@ def compile_messages(state: BattleState) -> list[dict[str, str]]:
 
 
 def _extract_json_text(raw: str) -> str:
-    match = _FENCE_RE.search(raw)
+    cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE)
+    match = _FENCE_RE.search(cleaned)
     if match:
         return match.group(1)
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        return raw[start : end + 1]
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = cleaned.find("{", idx)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(cleaned, start)
+            if isinstance(obj, dict):
+                return cleaned[start:end]
+        except json.JSONDecodeError:
+            pass
+        idx = start + 1
     raise ValueError("No JSON object found in LLM response")
 
 

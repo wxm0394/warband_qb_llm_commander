@@ -73,6 +73,7 @@ def _load_autotest_plugin():
         "try_begin",
         "else_try",
         "eq",
+        "neq",
         "ge",
         "gt",
         "str_store_string",
@@ -96,6 +97,7 @@ def _load_autotest_plugin():
         "mtef_visitor_source",
         "aif_start_alarmed",
         "ti_before_mission_start",
+        "ti_after_mission_start",
     ]
     for sym in symbols:
         setattr(compiler_mod, sym, _Sym(sym))
@@ -192,7 +194,8 @@ def test_autotest_harness_plugin_injection_and_register_protection() -> None:
         "scripts": [("game_receive_url_response", orig_body)],
         "mission_templates": [
             ("lead_charge", 0, -1, "Battle", [], []),
-            plugin.mission_templates[0],  # mt_autotest_studio must not get timeout injected
+            plugin.mission_templates[0],  # autotest_studio must not get timeout injected
+            ("mt_autotest_studio", 0, -1, "Legacy Studio", [], []),
         ],
     }
     plugin.preprocess_entities(glob)
@@ -202,12 +205,52 @@ def test_autotest_harness_plugin_injection_and_register_protection() -> None:
     assert (compiler.eq, compiler.reg0, plugin.AUTOQA_MAGIC_HEADER) in url_body[:exec_idx]
     for i in range(6):
         assert (compiler.assign, getattr(compiler, f"reg{96 + i}"), getattr(compiler, f"reg{i}")) in url_body[:exec_idx]
-    else_idx = url_body.index(compiler.else_try)
+    else_idx = url_body.index((compiler.else_try,))
     assert orig_body[0] in url_body[else_idx:]
+    assert url_body[-1] == (compiler.try_end,)
 
-    # lead_charge received 2 watchdog triggers; mt_autotest_studio kept its 1 original trigger
+    # Empty existing_body also wraps try_end as a 1-tuple
+    empty_url_body = plugin._build_autoqa_url_prefix([])
+    assert empty_url_body[-1] == (compiler.try_end,)
+
+    # Mission template name is autotest_studio (W.R.E.C.K. adds mt_ prefix automatically)
+    assert plugin.mission_templates[0][0] == "autotest_studio"
+    # Studio camera trigger runs after mission start (after agent/camera init)
+    assert plugin.mission_templates[0][5][0][0] == compiler.ti_after_mission_start
+
+    # lead_charge received 2 watchdog triggers; studio templates were skipped
     assert len(glob["mission_templates"][0][5]) == 2
     assert len(glob["mission_templates"][1][5]) == 2
+    assert len(glob["mission_templates"][2][5]) == 0
+
+    # Default-enabled inverted switch: (neq, "$g_autoqa_disabled", 1) across all 3 triggers
+    expected_gate = (compiler.neq, "$g_autoqa_disabled", 1)
+    assert expected_gate in plugin.simple_triggers[0][1]
+    assert expected_gate in plugin.mission_templates[0][5][1][3]
+    assert expected_gate in glob["mission_templates"][0][5][1][3]
+
+    # AUTOQA_CMD_START_BATTLE sets mt_lead_charge before visitors/jump_to_scene;
+    # PREPARE_QUICKSAVE and STUDIO_CAPTURE suppress duplicate same-frame /pull via :has_more=0
+    exec_body = dict(plugin.scripts)["autoqa_execute_command"]
+    battle_idx = exec_body.index((compiler.eq, ":cmd_id", plugin.AUTOQA_CMD_START_BATTLE))
+    jump_mission_idx = exec_body.index((compiler.set_jump_mission, "mt_lead_charge"), battle_idx)
+    visitor_idx = exec_body.index((compiler.set_visitor, 0, "trp_player"), battle_idx)
+    jump_scene_idx = exec_body.index((compiler.jump_to_scene, ":arg0", 0), battle_idx)
+    assert battle_idx < jump_mission_idx < visitor_idx < jump_scene_idx
+
+    save_idx = exec_body.index((compiler.eq, ":cmd_id", plugin.AUTOQA_CMD_PREPARE_QUICKSAVE))
+    save_hb_idx = exec_body.index(
+        (compiler.call_script, "script_autoqa_send_heartbeat", plugin.AUTOQA_STATE_READY_SAVE, 1),
+        save_idx,
+    )
+    assert exec_body[save_hb_idx + 1] == (compiler.assign, ":has_more", 0)
+
+    cap_idx = exec_body.index((compiler.eq, ":cmd_id", plugin.AUTOQA_CMD_STUDIO_CAPTURE))
+    cap_hb_idx = exec_body.index(
+        (compiler.call_script, "script_autoqa_send_heartbeat", plugin.AUTOQA_STATE_STUDIO, 0),
+        cap_idx,
+    )
+    assert exec_body[cap_hb_idx + 1] == (compiler.assign, ":has_more", 0)
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +369,18 @@ def test_savegame_rotator_ring_milestones_and_restore(tmp_path: Path) -> None:
         results.append(res)
 
     assert len(xdotool_calls) == 10
-    assert xdotool_calls[0] == ["xdotool", "key", "F12"]
+    assert xdotool_calls[0] == [
+        "xdotool",
+        "search",
+        "--onlyvisible",
+        "--name",
+        "Mount&Blade",
+        "windowactivate",
+        "--sync",
+        "key",
+        "--clearmodifiers",
+        "F12",
+    ]
     assert results[0].slot_index == 0
     assert results[8].slot_index == 8
     assert results[9].slot_index == 0  # ring wraparound
@@ -388,3 +442,121 @@ def test_gdb_commands_triage_and_30s_watchdog(tmp_path: Path) -> None:
     assert report.signal_sent == int(signal.SIGABRT)
     assert events == ["screenshot", "gdb", f"kill:9999:{int(signal.SIGABRT)}"]
     assert report.backtrace_path is not None and "modal loop" in report.backtrace_path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for Phase 2a runtime hardening
+# ---------------------------------------------------------------------------
+def test_watchdog_sharedlibrary_truncation_word_boundaries_and_process_lookup(tmp_path: Path) -> None:
+    gdb_output = (
+        "Program received signal SIGSEGV, Segmentation fault.\n"
+        "#0  0x08123456 in ?? () from ./mb_warband_linux\n"
+        "#1  0x08123999 in check_address_driver_state ()\n"
+        "From        To          Syms Read   Shared Object Library\n"
+        "0xf7a00000  0xf7b00000  Yes (*)     /usr/lib/i386-linux-gnu/libasound.so.2\n"
+        "0xf7b10000  0xf7b90000  Yes (*)     /usr/lib/i386-linux-gnu/libcurl.so.4\n"
+        "0xf7c00000  0xf7d00000  Yes (*)     /usr/lib/i386-linux-gnu/libGL.so.1\n"
+    )
+    assert classify_crash_backtrace(gdb_output) == "ENGINE_NULL_DEREF"
+    assert classify_crash_backtrace("Crash at invalid address in audio driver helper") == "UNKNOWN_CRASH"
+
+    now = [0.0]
+    wd = HeartbeatWatchdog(timeout_seconds=10.0, clock_fn=lambda: now[0])
+    now[0] = 15.0
+
+    def fake_gdb(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "ptrace: Operation not permitted\n")
+
+    def missing_kill(pid: int, sig: int) -> None:
+        raise ProcessLookupError(pid)
+
+    report = wd.check_and_handle(
+        pid=4242,
+        forensics_dir=tmp_path / "forensics_missing",
+        gdb_runner=fake_gdb,
+        kill_fn=missing_kill,
+    )
+    assert report.triggered is True
+    assert report.signal_sent is None
+    assert "PTRACE_DENIED" in report.classification
+    assert report.backtrace_path is not None
+    assert "ptrace: Operation not permitted" in report.backtrace_path.read_text(encoding="utf-8")
+
+
+def test_ipc_day365_milestone_studio_race_clamping_and_status() -> None:
+    from autoqa.ipc_controller import TelemetrySnapshot
+
+    planner = CampaignStressPlanner(
+        target_days=365,
+        quicksave_interval_days=30,
+        milestone_scene_id=55,
+        milestone_enemy_troop_id=77,
+    )
+    planner.last_quicksave_day = 330
+    planner.completed_milestones = {1, 30, 90, 180}
+
+    snap365 = TelemetrySnapshot(day=365, hour=12, state=1)
+    first = planner.plan_next(snap365)
+    assert [c.cmd_id for c in first] == [AutoQACmd.PREPARE_QUICKSAVE]
+
+    second = planner.plan_next(snap365)
+    assert [c.cmd_id for c in second] == [AutoQACmd.START_BATTLE]
+
+    third = planner.plan_next(snap365)
+    assert third == []
+
+    now = [200.0]
+    app = create_ipc_app(planner=None, clock=lambda: now[0])
+    client = TestClient(app)
+
+    enq = client.post(
+        "/enqueue",
+        json={"commands": [{"cmd_id": int(AutoQACmd.STUDIO_CAPTURE), "arg0": 1}]},
+    )
+    assert enq.status_code == 200 and enq.json()["queue_depth"] == 1
+
+    # Studio state=4 acknowledgement must NOT pop queued STUDIO_CAPTURE
+    r_studio = client.get("/heartbeat?day=10&hour=30&hp=150&state=4")
+    assert r_studio.status_code == 200
+    studio_cmd, studio_more = decode_ipc_command(r_studio.text)
+    assert studio_cmd.cmd_id == AutoQACmd.NOOP and studio_more is False
+
+    status1 = client.get("/status").json()
+    assert status1["queue_depth"] == 1
+    assert status1["heartbeat_count"] == 1
+    assert status1["last_heartbeat_ts"] == 200.0
+    assert status1["telemetry"]["hp"] == 100
+    assert status1["telemetry"]["hour"] == 24
+
+    now[0] = 205.0
+    r_hb2 = client.get("/heartbeat?day=10&hour=12&hp=80&state=1")
+    assert r_hb2.status_code == 200
+    popped_cmd, _ = decode_ipc_command(r_hb2.text)
+    assert popped_cmd.cmd_id == AutoQACmd.STUDIO_CAPTURE
+
+    status2 = client.get("/status").json()
+    assert status2["heartbeat_count"] == 2
+    assert status2["last_heartbeat_ts"] == 205.0
+
+
+def test_savegame_rotator_cursor_persistence_and_invalid_pid(tmp_path: Path) -> None:
+    save_dir = tmp_path / "Savegames" / "MyMod"
+    archive_dir = tmp_path / "archive"
+    save_dir.mkdir(parents=True)
+
+    rotator1 = SavegameRotator(save_dir=save_dir, archive_dir=archive_dir)
+    rotator1.quicksave_path.write_bytes(b"SAVE_0")
+    r0 = rotator1.rotate_from_quicksave(game_day=10)
+    assert r0.slot_index == 0 and r0.ring_path.name == "sg00.sav"
+
+    # Re-instantiate after cold restart: must advance to sg01.sav instead of overwriting sg00.sav
+    rotator2 = SavegameRotator(save_dir=save_dir, archive_dir=archive_dir)
+    rotator2.quicksave_path.write_bytes(b"SAVE_1")
+    r1 = rotator2.rotate_from_quicksave(game_day=20)
+    assert r1.slot_index == 1 and r1.ring_path.name == "sg01.sav"
+    assert (archive_dir / "ring" / "sg00.sav").read_bytes() == b"SAVE_0"
+    assert (archive_dir / "ring" / "sg01.sav").read_bytes() == b"SAVE_1"
+
+    # Invalid/non-positive PID must safely return None
+    assert read_process_vmsize_gib(-1) is None
+    assert read_process_vmsize_gib(0) is None

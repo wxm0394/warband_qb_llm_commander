@@ -6,7 +6,7 @@ from dataclasses import asdict
 from typing import Literal
 
 from fastapi import FastAPI, Query
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 
 from .config import GatewayConfig, load_config
 from .llm_client import CommanderLLMClient, OpenAICompatibleClient
@@ -59,7 +59,7 @@ def create_app(
         ai_y: int = Query(default=0, ge=-500, le=500),
         enemy_x: int = Query(default=0, ge=-500, le=500),
         enemy_y: int = Query(default=150, ge=-500, le=500),
-        terrain: str = Query(default="open_field"),
+        terrain: str = Query(default="open_field", max_length=32, pattern=r"^[a-zA-Z0-9_-]+$"),
         sync: Literal[0, 1] = Query(default=0),
         fmt: FormatType | None = Query(default=None),
     ):
@@ -86,7 +86,7 @@ def create_app(
         out_fmt = fmt or cfg.default_format
         encoded = encode_decision(decision, fmt=out_fmt)
         if out_fmt == "json":
-            return JSONResponse(content=__import__("json").loads(encoded))
+            return Response(content=encoded, media_type="application/json")
         return PlainTextResponse(content=encoded)
 
     return app

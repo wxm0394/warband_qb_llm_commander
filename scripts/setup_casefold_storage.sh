@@ -39,14 +39,14 @@ run_cmd() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --mode) MODE="$2"; shift 2 ;;
-        --dataset) DATASET="$2"; shift 2 ;;
-        --worker-id) WORKER_ID="$2"; shift 2 ;;
-        --image) IMAGE_PATH="$2"; shift 2 ;;
-        --mount-dir) MOUNT_DIR="$2"; shift 2 ;;
-        --size) SIZE="$2"; shift 2 ;;
-        --mod-src) MOD_SRC="$2"; shift 2 ;;
-        --mod-name) MOD_NAME="$2"; shift 2 ;;
+        --mode) [[ $# -ge 2 ]] || { echo "ERROR: --mode requires a value." >&2; exit 2; }; MODE="$2"; shift 2 ;;
+        --dataset) [[ $# -ge 2 ]] || { echo "ERROR: --dataset requires a value." >&2; exit 2; }; DATASET="$2"; shift 2 ;;
+        --worker-id) [[ $# -ge 2 ]] || { echo "ERROR: --worker-id requires a value." >&2; exit 2; }; WORKER_ID="$2"; shift 2 ;;
+        --image) [[ $# -ge 2 ]] || { echo "ERROR: --image requires a value." >&2; exit 2; }; IMAGE_PATH="$2"; shift 2 ;;
+        --mount-dir) [[ $# -ge 2 ]] || { echo "ERROR: --mount-dir requires a value." >&2; exit 2; }; MOUNT_DIR="$2"; shift 2 ;;
+        --size) [[ $# -ge 2 ]] || { echo "ERROR: --size requires a value." >&2; exit 2; }; SIZE="$2"; shift 2 ;;
+        --mod-src) [[ $# -ge 2 ]] || { echo "ERROR: --mod-src requires a value." >&2; exit 2; }; MOD_SRC="$2"; shift 2 ;;
+        --mod-name) [[ $# -ge 2 ]] || { echo "ERROR: --mod-name requires a value." >&2; exit 2; }; MOD_NAME="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
@@ -59,6 +59,11 @@ if [[ -z "${MODE}" ]]; then
     exit 2
 fi
 
+if [[ -z "${MOD_NAME}" || "${MOD_NAME}" == "." || "${MOD_NAME}" == ".." || ! "${MOD_NAME}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "ERROR: Invalid --mod-name '${MOD_NAME}': must match ^[A-Za-z0-9._-]+$ and not be '.' or '..'." >&2
+    exit 2
+fi
+
 if [[ "${MODE}" == "zfs" ]]; then
     if [[ -z "${DATASET}" ]]; then
         echo "ERROR: --dataset is required for --mode zfs." >&2
@@ -67,13 +72,23 @@ if [[ "${MODE}" == "zfs" ]]; then
     BASE_SNAP="${DATASET}@base"
     CLONE_DS="${DATASET}-${WORKER_ID}"
     run_cmd zfs create -o casesensitivity=insensitive -o normalization=formD "${DATASET}"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        MOUNTPOINT="/${DATASET}"
+    else
+        MOUNTPOINT="$(zfs get -H -o value mountpoint "${DATASET}")"
+    fi
     if [[ -n "${MOD_SRC}" ]]; then
-        run_cmd rsync -a "${MOD_SRC%/}/" "/${DATASET}/"
+        run_cmd rsync -a "${MOD_SRC%/}/" "${MOUNTPOINT%/}/"
     fi
     run_cmd zfs snapshot "${BASE_SNAP}"
     run_cmd zfs clone "${BASE_SNAP}" "${CLONE_DS}"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        CLONE_MOUNTPOINT="/${CLONE_DS}"
+    else
+        CLONE_MOUNTPOINT="$(zfs get -H -o value mountpoint "${CLONE_DS}")"
+    fi
     echo "[ok] ZFS worker volume ready. Docker bind mount:"
-    echo "  -v /${CLONE_DS}:/opt/warband/Modules/${MOD_NAME}:rw"
+    echo "  -v ${CLONE_MOUNTPOINT}:/opt/warband/Modules/${MOD_NAME}:rw"
     exit 0
 fi
 
@@ -82,10 +97,19 @@ if [[ "${MODE}" == "ext4-loopback" ]]; then
         echo "ERROR: --image and --mount-dir are required for --mode ext4-loopback." >&2
         exit 2
     fi
-    # Hard redline: never touch /var/lib/docker with ext4 casefold
-    if [[ "${IMAGE_PATH}" == /var/lib/docker* || "${MOUNT_DIR}" == /var/lib/docker* ]]; then
+    # Hard redline: never touch /var/lib/docker with ext4 casefold (resolve traversal first)
+    NORM_IMAGE_PATH="$(realpath -m "${IMAGE_PATH}")"
+    NORM_MOUNT_DIR="$(realpath -m "${MOUNT_DIR}")"
+    if [[ "${NORM_IMAGE_PATH}" == "/var/lib/docker" || "${NORM_IMAGE_PATH}" == /var/lib/docker/* || "${NORM_MOUNT_DIR}" == "/var/lib/docker" || "${NORM_MOUNT_DIR}" == /var/lib/docker/* ]]; then
         echo "ERROR: Refusing to create or mount ext4 casefold inside /var/lib/docker (overlay2 kernel conflict)." >&2
         exit 3
+    fi
+    IMAGE_PATH="${NORM_IMAGE_PATH}"
+    MOUNT_DIR="${NORM_MOUNT_DIR}"
+
+    if mountpoint -q "${MOUNT_DIR}"; then
+        echo "ERROR: Mount point '${MOUNT_DIR}' is already mounted; refusing to truncate/format." >&2
+        exit 1
     fi
 
     MOD_TARGET="${MOUNT_DIR%/}/${MOD_NAME}"

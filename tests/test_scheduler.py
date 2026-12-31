@@ -69,3 +69,64 @@ def test_scheduler_falls_back_on_llm_error() -> None:
         assert scheduler.stats().failed_llm == 1
 
     asyncio.run(_run())
+
+
+def test_scheduler_resets_cache_on_new_battle_seq_wrap() -> None:
+    async def _run() -> None:
+        fake = _DelayedFakeLLM(delay_s=0.01)
+        scheduler = LatestWinsScheduler(llm_client=fake)
+
+        r_old = scheduler.submit_and_get(BattleState(seq=100))
+        assert r_old.source == DecisionSource.FALLBACK
+        await scheduler.wait_idle()
+        assert scheduler.stats().cached_seq == 100
+
+        # New battle starts and seq wraps back to 1
+        r_new = scheduler.submit_and_get(BattleState(seq=1))
+        assert r_new.source == DecisionSource.FALLBACK
+        assert scheduler.stats().cached_seq == -1
+        assert scheduler.stats().latest_seq == 1
+
+        await scheduler.wait_idle()
+        assert scheduler.stats().cached_seq == 1
+        assert fake.seen_seqs == [100, 1]
+        await scheduler.close()
+
+    asyncio.run(_run())
+
+
+def test_scheduler_degrades_to_fallback_when_cache_too_old() -> None:
+    class _OneShotFakeLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def decide(self, state: BattleState) -> CommanderDecision:
+            self.calls += 1
+            if self.calls == 1:
+                return CommanderDecision(
+                    seq=state.seq,
+                    source=DecisionSource.LLM_LIVE,
+                    d0=DivisionOrder(cmd=OrderCode.VOLLEY_LINE, x=0, y=0),
+                    d1=DivisionOrder(cmd=OrderCode.HOLD, x=0, y=0),
+                    d2=DivisionOrder(cmd=OrderCode.SCREEN, x=0, y=15),
+                    d3=DivisionOrder(cmd=OrderCode.HOLD, x=0, y=-20),
+                )
+            raise TimeoutError("llm down")
+
+    async def _run() -> None:
+        scheduler = LatestWinsScheduler(llm_client=_OneShotFakeLLM(), max_cache_age_ticks=5)
+
+        r10 = await scheduler.decide_sync(BattleState(seq=10))
+        assert r10.source == DecisionSource.LLM_LIVE
+
+        r15 = scheduler.submit_and_get(BattleState(seq=15))
+        assert r15.source == DecisionSource.LLM_CACHED
+
+        r16 = scheduler.submit_and_get(BattleState(seq=16, e_cav_n=20, e_cav_dist=20))
+        assert r16.source == DecisionSource.FALLBACK
+        assert r16.d0.cmd == OrderCode.FORM_SQUARE
+
+        await scheduler.wait_idle()
+        await scheduler.close()
+
+    asyncio.run(_run())

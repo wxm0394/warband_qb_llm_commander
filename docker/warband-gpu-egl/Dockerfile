@@ -50,7 +50,8 @@ RUN dpkg --add-architecture i386 \
 # Install VirtualGL 64-bit launcher + 32-bit libvglfaker.so for 32-bit mb_warband_linux EGL interception
 RUN curl -fsSL "https://github.com/VirtualGL/virtualgl/releases/download/${VIRTUALGL_VERSION}/virtualgl_${VIRTUALGL_VERSION}_amd64.deb" -o /tmp/vgl64.deb \
     && curl -fsSL "https://github.com/VirtualGL/virtualgl/releases/download/${VIRTUALGL_VERSION}/virtualgl32_${VIRTUALGL_VERSION}_amd64.deb" -o /tmp/vgl32.deb \
-    && dpkg -i /tmp/vgl64.deb /tmp/vgl32.deb || apt-get update && apt-get -f install -y --no-install-recommends \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/vgl64.deb /tmp/vgl32.deb \
     && rm -f /tmp/vgl64.deb /tmp/vgl32.deb \
     && rm -rf /var/lib/apt/lists/*
 

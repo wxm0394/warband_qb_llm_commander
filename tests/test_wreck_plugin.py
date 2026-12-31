@@ -67,6 +67,8 @@ def _load_plugin_with_mock_wreck():
         "else_try",
         "try_end",
         "try_for_agents",
+        "get_player_agent_no",
+        "agent_is_active",
         "agent_is_alive",
         "agent_is_human",
         "agent_get_team",
@@ -150,8 +152,9 @@ def test_preprocess_wraps_existing_url_response_and_protects_high_registers() ->
         assert snap_stmt in body[:dispatch_idx]
 
     # Original mod logic must remain intact inside else_try fallback
-    else_idx = body.index((compiler.else_try))
+    else_idx = body.index((compiler.else_try,))
     assert orig_body[0] in body[else_idx:]
+    assert body[-1] == (compiler.try_end,)
 
 
 def test_preprocess_creates_url_response_when_absent_and_gates_quick_battle() -> None:
@@ -238,3 +241,48 @@ def test_telemetry_url_template_matches_gateway_tick_endpoint() -> None:
     resp = client.get(f"{parsed.path}?{parsed.query}")
     assert resp.status_code == 200
     assert len(resp.text.strip().split("|")) == 15
+
+
+def test_url_response_uses_strict_gt_seq_dedup() -> None:
+    plugin, _, compiler = _load_plugin_with_mock_wreck()
+    glob = {"scripts": [], "mission_templates": []}
+    plugin.preprocess_entities(glob)
+    _, body = glob["scripts"][0]
+
+    assert (compiler.gt, compiler.reg1, "$g_llm_applied_seq") in body
+    assert (compiler.ge, compiler.reg1, "$g_llm_applied_seq") not in body
+
+
+def test_apply_division_order_screen_and_move_orders_use_hold() -> None:
+    plugin, _, compiler = _load_plugin_with_mock_wreck()
+    body = dict(plugin.scripts)["llm_apply_division_order"]
+
+    screen_idx = body.index((compiler.eq, ":cmd", plugin.LLM_CMD_SCREEN))
+    assert body[screen_idx + 1 : screen_idx + 4] == [
+        (compiler.team_set_order_position, ":team", ":division", compiler.pos96),
+        (compiler.team_give_order, ":team", ":division", compiler.mordr_hold),
+        (compiler.team_give_order, ":team", ":division", compiler.mordr_spread_out),
+    ]
+
+    adv_idx = body.index((compiler.eq, ":cmd", plugin.LLM_CMD_ADVANCE))
+    assert body[adv_idx + 1 : adv_idx + 3] == [
+        (compiler.team_set_order_position, ":team", ":division", compiler.pos96),
+        (compiler.team_give_order, ":team", ":division", compiler.mordr_hold),
+    ]
+
+    fb_idx = body.index((compiler.eq, ":cmd", plugin.LLM_CMD_FALL_BACK))
+    assert body[fb_idx + 1 : fb_idx + 3] == [
+        (compiler.team_set_order_position, ":team", ":division", compiler.pos96),
+        (compiler.team_give_order, ":team", ":division", compiler.mordr_hold),
+    ]
+
+
+def test_collect_tick_dynamically_detects_ai_team() -> None:
+    plugin, _, compiler = _load_plugin_with_mock_wreck()
+    body = dict(plugin.scripts)["llm_collect_and_request_tick"]
+
+    assert (compiler.get_player_agent_no, ":player_agent") in body
+    assert (compiler.agent_is_active, ":player_agent") in body
+    assert (compiler.agent_get_team, ":player_team", ":player_agent") in body
+    assert (compiler.assign, "$g_llm_ai_team", 0) in body
+    assert (compiler.assign, "$g_llm_ai_team", 1) in body

@@ -12,9 +12,11 @@ Implements the six deterministic pre-launch gates from the Native Linux Warband 
 from __future__ import annotations
 
 import json
+import os
 import re
 import struct
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -22,6 +24,8 @@ from typing import Any
 
 DDS_MAGIC = b"DDS "
 DDS_HEADER_SIZE = 128
+DDPF_FOURCC = 0x4
+_VALID_COMPRESSED_FOURCCS = ("DXT1", "DXT3", "DXT5", "DX10")
 
 _SKINNING_SHADER_HINTS = ("skin", "iron_shader_skin", "agent_shader", "bump_skin", "standart_nospec_skin")
 
@@ -72,7 +76,8 @@ class StaticAuditReport:
 
 def parse_dds_header(dds_path: Path) -> dict[str, Any]:
     """Parse standard 128-byte binary DDS header (magic, dimensions, mipmaps, FourCC)."""
-    raw = dds_path.read_bytes()
+    with dds_path.open("rb") as f:
+        raw = f.read(DDS_HEADER_SIZE)
     if len(raw) < DDS_HEADER_SIZE or raw[:4] != DDS_MAGIC:
         return {"valid": False, "error": "Invalid DDS magic or truncated header (<128 bytes)"}
 
@@ -81,9 +86,25 @@ def parse_dds_header(dds_path: Path) -> dict[str, Any]:
     # dwDepth(4), dwMipMapCount(4), dwReserved1[11](44), ddspf(32 bytes starting at offset 76)
     dw_size, _flags, height, width, _pitch, _depth, mip_count = struct.unpack_from("<7I", raw, 4)
     pf_flags, fourcc_bytes = struct.unpack_from("<I4s", raw, 80)
-    fourcc = fourcc_bytes.decode("ascii", errors="replace").rstrip("\x00")
+    has_fourcc = bool(pf_flags & DDPF_FOURCC)
+    if has_fourcc:
+        fourcc = fourcc_bytes.decode("ascii", errors="replace").rstrip("\x00")
+    else:
+        fourcc = "UNCOMPRESSED"
+
+    valid = dw_size == 124 and width > 0 and height > 0
+    if valid and has_fourcc and fourcc not in _VALID_COMPRESSED_FOURCCS:
+        return {
+            "valid": False,
+            "error": f"Unsupported DDS FourCC {fourcc!r}",
+            "width": width,
+            "height": height,
+            "mip_count": mip_count,
+            "pf_flags": pf_flags,
+            "fourcc": fourcc,
+        }
     return {
-        "valid": dw_size == 124 and width > 0 and height > 0,
+        "valid": valid,
         "width": width,
         "height": height,
         "mip_count": mip_count,
@@ -156,15 +177,58 @@ def parse_openbrf_dump(dump_text: str) -> BrfInventory:
     return inv
 
 
-def run_openbrf_dump(openbrf_bin: Path, mod_dir: Path) -> BrfInventory:
+def run_openbrf_dump(openbrf_bin: Path, mod_dir: Path, timeout: int = 120) -> BrfInventory:
     """Invoke native Linux OpenBRF Redux headless `--dump` across module BRF resources."""
-    proc = subprocess.run(
-        [str(openbrf_bin), "--dump", str(mod_dir)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return parse_openbrf_dump(proc.stdout)
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    with tempfile.TemporaryDirectory(prefix="openbrf_dump_") as tmp_dir:
+        out_txt = Path(tmp_dir) / "dump.txt"
+        proc = subprocess.run(
+            [str(openbrf_bin), "--dump", str(mod_dir), str(out_txt)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=timeout,
+            env=env,
+        )
+        if out_txt.is_file():
+            file_text = out_txt.read_text(encoding="utf-8", errors="replace")
+            if file_text.strip():
+                return parse_openbrf_dump(file_text)
+        return parse_openbrf_dump(proc.stdout)
+
+
+def _load_base_game_meshes(base_game_dir: Path) -> set[str]:
+    """Collect mesh identifiers from Native `CommonRes/` BRF packs for whitelist matching."""
+    meshes: set[str] = set()
+    common_res = base_game_dir / "CommonRes"
+    if not common_res.is_dir():
+        return meshes
+    for brf_path in common_res.iterdir():
+        if not brf_path.is_file():
+            continue
+        if brf_path.suffix.lower() == ".brf":
+            meshes.add(brf_path.stem)
+            raw = brf_path.read_bytes()
+            for tok in re.findall(rb"[A-Za-z0-9_.-]{2,64}", raw):
+                meshes.add(tok.decode("ascii", errors="ignore"))
+    return meshes
+
+
+def parse_map_icons_mesh_refs(map_icons_txt: Path) -> list[tuple[str, str]]:
+    """Extract mesh names referenced by compiled Warband `map_icons.txt`."""
+    refs: list[tuple[str, str]] = []
+    if not map_icons_txt.is_file():
+        return refs
+    for raw_line in map_icons_txt.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) < 4 or parts[0] == "map_icons_file":
+            continue
+        if not (parts[0][0].isalpha() or parts[0][0] == "_"):
+            continue
+        if not re.fullmatch(r"-?\d+", parts[1]):
+            continue
+        refs.append(("map_icons.txt", parts[2]))
+    return refs
 
 
 def _extract_txt_mesh_refs(mod_dir: Path) -> list[tuple[str, str]]:
@@ -178,6 +242,9 @@ def _extract_txt_mesh_refs(mod_dir: Path) -> list[tuple[str, str]]:
             if len(parts) >= 3 and parts[0].startswith("mesh_"):
                 refs.append(("meshes.txt", parts[2]))
 
+    # map_icons.txt: "<icon_id> <flags> <mesh_name> <scale> ..."
+    refs.extend(parse_map_icons_mesh_refs(mod_dir / "map_icons.txt"))
+
     # scene_props.txt: "spr_<id> <flags> <hit_points> <mesh_name> <collision_mesh>"
     spr_txt = mod_dir / "scene_props.txt"
     if spr_txt.is_file():
@@ -186,15 +253,18 @@ def _extract_txt_mesh_refs(mod_dir: Path) -> list[tuple[str, str]]:
             if len(parts) >= 4 and parts[0].startswith("spr_"):
                 refs.append(("scene_props.txt", parts[3]))
 
-    # item_kinds1.txt: lines starting with " itm_<id> " followed on same line by "<mesh_count> <mesh_name> ..."
+    # item_kinds1.txt: "itm_<id> <name> <plural_name> <mesh_count> <mesh_0> <mod_bits_0> <mesh_1> <mod_bits_1> ..."
     items_txt = mod_dir / "item_kinds1.txt"
     if items_txt.is_file():
         for line in items_txt.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.strip().split()
             if len(parts) >= 5 and parts[0].startswith("itm_"):
-                # Standard Warband item_kinds1 line: itm_id name plural_name mesh_count mesh_name ...
-                if parts[3].isdigit() and int(parts[3]) >= 1:
-                    refs.append(("item_kinds1.txt", parts[4]))
+                if parts[3].isdigit():
+                    mesh_count = int(parts[3])
+                    for k in range(mesh_count):
+                        idx = 4 + 2 * k
+                        if idx < len(parts):
+                            refs.append(("item_kinds1.txt", parts[idx]))
     return refs
 
 
@@ -241,10 +311,24 @@ def audit_module_ini(mod_dir: Path) -> list[AuditFinding]:
     return findings
 
 
-def audit_fonts_and_case(mod_dir: Path, inv: BrfInventory | None) -> list[AuditFinding]:
+def audit_fonts_and_case(
+    mod_dir: Path,
+    inv: BrfInventory | None,
+    base_game_dir: Path | None = None,
+    base_brf_inventory: BrfInventory | None = None,
+) -> list[AuditFinding]:
     findings: list[AuditFinding] = []
     textures_dir = mod_dir / "Textures"
     data_dir = mod_dir / "Data"
+
+    base_tex_files: set[str] = set()
+    if base_game_dir is not None:
+        base_tex_dir = Path(base_game_dir) / "Textures"
+        if base_tex_dir.is_dir():
+            base_tex_files.update(p.name for p in base_tex_dir.iterdir() if p.is_file())
+    if base_brf_inventory is not None:
+        for tex in base_brf_inventory.textures:
+            base_tex_files.add(tex if tex.lower().endswith(".dds") else f"{tex}.dds")
 
     # 1. Native Linux font case-sensitivity & DXT5 check (Section 2.2)
     if textures_dir.is_dir():
@@ -279,7 +363,7 @@ def audit_fonts_and_case(mod_dir: Path, inv: BrfInventory | None) -> list[AuditF
             for tex_ref in sorted(inv.textures):
                 expected = tex_ref if tex_ref.lower().endswith(".dds") else f"{tex_ref}.dds"
                 referenced_dds_lower.add(expected.lower())
-                if expected not in actual_tex_files:
+                if expected not in actual_tex_files and expected not in base_tex_files:
                     if expected.lower() in lower_tex_map:
                         findings.append(
                             AuditFinding(
@@ -426,12 +510,22 @@ def audit_glshaders(mod_dir: Path) -> list[AuditFinding]:
     return findings
 
 
-def audit_brf_cross_references(mod_dir: Path, inv: BrfInventory) -> list[AuditFinding]:
+def audit_brf_cross_references(
+    mod_dir: Path,
+    inv: BrfInventory,
+    base_game_dir: Path | None = None,
+    base_brf_inventory: BrfInventory | None = None,
+) -> list[AuditFinding]:
     findings: list[AuditFinding] = []
+    allowed_meshes = set(inv.meshes)
+    if base_brf_inventory is not None:
+        allowed_meshes.update(base_brf_inventory.meshes)
+    if base_game_dir is not None:
+        allowed_meshes.update(_load_base_game_meshes(Path(base_game_dir)))
 
     # 1. Broken mesh references from compiled .txt tables
     for src_file, mesh_name in _extract_txt_mesh_refs(mod_dir):
-        if mesh_name != "0" and mesh_name not in inv.meshes:
+        if mesh_name != "0" and mesh_name not in allowed_meshes:
             findings.append(
                 AuditFinding(
                     code="BROKEN_MESH_REF",
@@ -477,6 +571,8 @@ def run_static_audit(
     brf_inventory: BrfInventory | None = None,
     openbrf_dump_path: Path | None = None,
     openbrf_bin: Path | None = None,
+    base_game_dir: Path | None = None,
+    base_brf_inventory: BrfInventory | None = None,
 ) -> StaticAuditReport:
     """Execute full Stage 1 static pre-flight audit and return structured report."""
     root = Path(mod_dir)
@@ -488,8 +584,12 @@ def run_static_audit(
 
     report = StaticAuditReport(mod_dir=str(root))
     report.findings.extend(audit_module_ini(root))
-    report.findings.extend(audit_fonts_and_case(root, inv))
+    report.findings.extend(
+        audit_fonts_and_case(root, inv, base_game_dir=base_game_dir, base_brf_inventory=base_brf_inventory)
+    )
     report.findings.extend(audit_glshaders(root))
     if inv is not None:
-        report.findings.extend(audit_brf_cross_references(root, inv))
+        report.findings.extend(
+            audit_brf_cross_references(root, inv, base_game_dir=base_game_dir, base_brf_inventory=base_brf_inventory)
+        )
     return report

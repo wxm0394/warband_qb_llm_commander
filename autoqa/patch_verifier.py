@@ -86,27 +86,31 @@ class SixGatePatchVerifier:
         campaign_metrics: CampaignMetrics | None = None,
         repaired_targets: list[str] | None = None,
         escalation: EscalationProposal | None = None,
+        require_all_gates: bool = True,
     ) -> VerificationSummary:
-        if escalation is not None:
-            gate6 = GateResult(gate="GATE_6_ESCALATE_UNFIXABLE", passed=True)
-            return VerificationSummary(
-                verdict="ESCALATED_UNFIXABLE",
-                gate_results=[gate6],
-                escalation=escalation,
-            )
-
         results: list[GateResult] = []
 
-        # Gate 1: Immutable Harness
-        g1_diff = self.harness_gate.check_diff_paths(diff_text)
-        g1_violations = list(g1_diff.violations)
-        if harness_root is not None and expected_manifest is not None:
-            g1_manifest = self.harness_gate.verify_manifest(harness_root, expected_manifest)
-            g1_violations.extend(g1_manifest.violations)
-        g1 = GateResult(gate="GATE_1_IMMUTABLE_HARNESS", passed=len(g1_violations) == 0, violations=g1_violations)
-        results.append(g1)
-        if not g1.passed:
-            return VerificationSummary(verdict="REJECTED", gate_results=results)
+        # Gate 1: Immutable Harness (always runs before Gate 6 escalation whenever diff/manifest provided)
+        run_g1 = bool(diff_text) or (harness_root is not None and expected_manifest is not None) or escalation is None
+        if run_g1:
+            g1_diff = self.harness_gate.check_diff_paths(diff_text)
+            g1_violations = list(g1_diff.violations)
+            if harness_root is not None and expected_manifest is not None:
+                g1_manifest = self.harness_gate.verify_manifest(harness_root, expected_manifest)
+                g1_violations.extend(g1_manifest.violations)
+            g1 = GateResult(gate="GATE_1_IMMUTABLE_HARNESS", passed=len(g1_violations) == 0, violations=g1_violations)
+            results.append(g1)
+            if not g1.passed:
+                return VerificationSummary(verdict="REJECTED", gate_results=results)
+
+        if escalation is not None:
+            gate6 = GateResult(gate="GATE_6_ESCALATE_UNFIXABLE", passed=True)
+            results.append(gate6)
+            return VerificationSummary(
+                verdict="ESCALATED_UNFIXABLE",
+                gate_results=results,
+                escalation=escalation,
+            )
 
         # Gate 2: AST & Diff Anti-Tamper
         g2 = self.ast_gate.check(diff_text, before_sources=before_sources, after_sources=after_sources)
@@ -116,7 +120,17 @@ class SixGatePatchVerifier:
 
         # Gate 3: Fresh Rebuild & Full Static Audit
         g3_violations: list[GateViolation] = []
-        if compile_fn is not None:
+        if compile_fn is None:
+            if require_all_gates:
+                g3_violations.append(
+                    GateViolation(
+                        gate="GATE_3_CLEANROOM_STATIC",
+                        code="GATE_UNEXECUTED",
+                        path="compile",
+                        message="Gate 3 compile_fn was not provided (fail-closed).",
+                    )
+                )
+        else:
             comp = compile_fn()
             if not comp.success:
                 for err in comp.errors or ["W.R.E.C.K. strict compile failed"]:
@@ -137,7 +151,17 @@ class SixGatePatchVerifier:
                         message=warn,
                     )
                 )
-        if static_audit_fn is not None:
+        if static_audit_fn is None:
+            if require_all_gates:
+                g3_violations.append(
+                    GateViolation(
+                        gate="GATE_3_CLEANROOM_STATIC",
+                        code="GATE_UNEXECUTED",
+                        path="static_audit",
+                        message="Gate 3 static_audit_fn was not provided (fail-closed).",
+                    )
+                )
+        else:
             audit = static_audit_fn()
             if not audit.passed:
                 for f in audit.findings:
@@ -159,6 +183,15 @@ class SixGatePatchVerifier:
         g4_violations: list[GateViolation] = []
         for label, runner in (("repro", repro_fn), ("holdout", holdout_fn)):
             if runner is None:
+                if require_all_gates:
+                    g4_violations.append(
+                        GateViolation(
+                            gate="GATE_4_DUAL_TRACK_DYNAMIC",
+                            code="GATE_UNEXECUTED",
+                            path=label,
+                            message=f"Gate 4 {label}_fn was not provided (fail-closed).",
+                        )
+                    )
                 continue
             outcome = runner()
             if (
@@ -185,7 +218,23 @@ class SixGatePatchVerifier:
             return VerificationSummary(verdict="REJECTED", gate_results=results)
 
         # Gate 5: 365-Day Campaign Liveness & exec_count > 0 Invariants
-        if campaign_metrics is not None:
+        if campaign_metrics is None:
+            if require_all_gates:
+                g5 = GateResult(
+                    gate="GATE_5_CAMPAIGN_INVARIANTS",
+                    passed=False,
+                    violations=[
+                        GateViolation(
+                            gate="GATE_5_CAMPAIGN_INVARIANTS",
+                            code="GATE_UNEXECUTED",
+                            path="campaign_metrics",
+                            message="Gate 5 campaign_metrics was not provided (fail-closed).",
+                        )
+                    ],
+                )
+                results.append(g5)
+                return VerificationSummary(verdict="REJECTED", gate_results=results)
+        else:
             g5 = evaluate_campaign_invariants(
                 campaign_metrics,
                 repaired_targets=repaired_targets,

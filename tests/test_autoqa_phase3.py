@@ -35,14 +35,28 @@ def test_gpu_egl_docker_and_entrypoint_invariants() -> None:
 
     assert "dpkg --add-architecture i386" in dockerfile
     assert "virtualgl32" in dockerfile
+    assert "dpkg -i" not in dockerfile
+    assert "apt-get install -y --no-install-recommends /tmp/vgl64.deb /tmp/vgl32.deb" in dockerfile
     assert "VGL_DISPLAY=egl" in dockerfile
     assert "WARBAND_PROFILE=studio_visual" in dockerfile
     assert "tesseract-ocr" in dockerfile
 
     assert "libvglfaker.so" in entrypoint
     assert "vglrun -d" in entrypoint
+    assert "exec vglrun" not in entrypoint
+    assert 'vglrun -d "${VGL_DISPLAY}" ./mb_warband_linux &' in entrypoint
     assert "h264_vaapi" in entrypoint
     assert "libSDL2-2.0.so.0" in entrypoint
+    assert "libGLEW.so.1.10" in entrypoint and "libGLEW.so.2.1" in entrypoint
+    assert entrypoint.count("-movflags +frag_keyframe+empty_moov") == 2
+    assert "APP_PID=$!" in entrypoint
+    assert "trap forward_sig INT TERM" in entrypoint
+    assert "trap cleanup EXIT" in entrypoint
+    assert 'kill -INT "${FFMPEG_PID}"' in entrypoint
+    assert 'wait "${FFMPEG_PID}"' in entrypoint
+    assert 'kill -TERM "${XVFB_PID}"' in entrypoint
+    assert 'wait "${XVFB_PID}"' in entrypoint
+    assert 'exit "${RC}"' in entrypoint
 
 
 # ---------------------------------------------------------------------------
@@ -196,3 +210,101 @@ def test_two_stage_bug_ticket_synthesis_and_escalation(tmp_path: Path) -> None:
     art_ticket = synthesize_bug_ticket(mod_name="MyMod", visual_findings=vlm_clip)
     assert art_ticket.escalate_unfixable is True
     assert "3D art" in art_ticket.escalate_reason
+
+
+# ---------------------------------------------------------------------------
+# 6. P1 Regression Tests (VLM dedup/malformed JSON, desert tone, capture sync, Stage B refiner)
+# ---------------------------------------------------------------------------
+def test_vlm_confirmed_views_dedup_and_malformed_json_resilience() -> None:
+    # Duplicate view ["front", "front"] must downgrade to CANDIDATE_LOW_CONFIDENCE
+    dup_raw = '{"defects":[{"type":"CLIPPING","confirmed_views":["front","front"],"description":"Dup view"}]}'
+    dup_findings = parse_vlm_defects_response(dup_raw)
+    assert len(dup_findings) == 1
+    assert dup_findings[0].severity == "CANDIDATE_LOW_CONFIDENCE"
+    assert dup_findings[0].metrics["view_count"] == 1
+    assert dup_findings[0].metrics["confirmed_views"] == ["front"]
+
+    # <think>...</think> preamble + mixed-case valid views still parses cleanly
+    think_raw = (
+        '<think>Checking front and side...</think>\n'
+        'Result: {"defects":[{"type":"NORMAL_FLIP","confirmed_views":["FRONT"," Side ","invalid_view"],"description":"Inverted normal"}]} trailing'
+    )
+    think_findings = parse_vlm_defects_response(think_raw)
+    assert len(think_findings) == 1
+    assert think_findings[0].code == "VLM_NORMAL_FLIP"
+    assert think_findings[0].severity == "HIGH_CONFIDENCE"
+    assert think_findings[0].metrics["view_count"] == 2
+    assert think_findings[0].metrics["confirmed_views"] == ["front", "side"]
+
+    # Completely malformed VLM output must not raise; returns degraded low-confidence warning
+    bad_findings = parse_vlm_defects_response("<think>oops</think> not valid json at all {{{")
+    assert len(bad_findings) == 1
+    assert bad_findings[0].code == "VLM_PARSE_ERROR"
+    assert bad_findings[0].severity == "CANDIDATE_LOW_CONFIDENCE"
+
+
+def test_stage1_yellow_block_excludes_desert_warm_tones() -> None:
+    # Desert / wheat field warm palette (low saturation) must NOT trigger FONT_YELLOW_BLOCK
+    desert = np.full((180, 320, 3), (210, 185, 110), dtype=np.uint8)
+    desert_codes = {f.code for f in analyze_frame_pixels(desert)}
+    assert "FONT_YELLOW_BLOCK" not in desert_codes
+
+    # Bright saturated yellow mosaic block MUST trigger HIGH_CONFIDENCE FONT_YELLOW_BLOCK
+    corrupted = np.full((180, 320, 3), 50, dtype=np.uint8)
+    corrupted[20:120, 40:260, :] = (240, 220, 10)
+    corrupted_findings = [f for f in analyze_frame_pixels(corrupted) if f.code == "FONT_YELLOW_BLOCK"]
+    assert len(corrupted_findings) == 1
+    assert corrupted_findings[0].severity == "HIGH_CONFIDENCE"
+
+
+def test_4view_studio_capture_sync_order(tmp_path: Path, monkeypatch) -> None:
+    events: list[str] = []
+
+    def trigger_view(idx: int) -> None:
+        events.append(f"trigger:{idx}")
+
+    def wait_ready(idx: int) -> None:
+        events.append(f"wait:{idx}")
+
+    def fake_sleep(sec: float) -> None:
+        events.append(f"sleep:{sec}")
+
+    def fake_grab(reg):
+        events.append("grab")
+        return np.full((60, 80, 3), 128, dtype=np.uint8)
+
+    monkeypatch.setattr("autoqa.studio_capture.time.sleep", fake_sleep)
+    capturer = MitShmCapturer(display=":99", grab_fn=fake_grab)
+    capture_4view_studio_sequence(
+        capturer=capturer,
+        trigger_view_fn=trigger_view,
+        out_dir=tmp_path / "sync_studio",
+        asset_id="itm_sync_test",
+        wait_ready_fn=wait_ready,
+        settle_seconds=0.05,
+    )
+
+    expected: list[str] = []
+    for idx in range(4):
+        expected.extend([f"trigger:{idx}", f"wait:{idx}", "sleep:0.05", "grab"])
+    assert events == expected
+
+
+def test_bug_ticket_stage_b_ignores_non_string_or_blank_refiner_fields() -> None:
+    static_err = AuditFinding(
+        code="TEXTURE_MISSING",
+        severity="ERROR",
+        path="Textures/missing.dds",
+        message="Missing texture",
+    )
+
+    ticket = synthesize_bug_ticket(
+        mod_name="MyMod",
+        static_findings=[static_err],
+        llm_refiner=lambda raw: {  # type: ignore[arg-type,return-value]
+            "title": 12345,
+            "root_cause_hypothesis": "   ",
+        },
+    )
+    assert ticket.title == "[MyMod] Static pre-flight error TEXTURE_MISSING on Textures/missing.dds"
+    assert ticket.root_cause_hypothesis == "Missing texture"

@@ -65,8 +65,35 @@ fi
 export DISPLAY=":${DISPLAY_NUM}"
 Xvfb "${DISPLAY}" -screen 0 1280x720x24 -nolisten tcp &
 XVFB_PID=$!
-trap 'kill "${XVFB_PID}" 2>/dev/null || true' EXIT
+APP_PID=""
+
+forward_sig() {
+    if [[ -n "${APP_PID}" ]]; then
+        kill -TERM "${APP_PID}" 2>/dev/null || true
+    fi
+}
+
+cleanup() {
+    if [[ -n "${APP_PID}" ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+        kill -TERM "${APP_PID}" 2>/dev/null || true
+        wait "${APP_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${XVFB_PID}" ]]; then
+        kill -TERM "${XVFB_PID}" 2>/dev/null || true
+        wait "${XVFB_PID}" 2>/dev/null || true
+    fi
+}
+
+trap forward_sig INT TERM
+trap cleanup EXIT
 
 sleep 1
 cd "${WARBAND_DIR}"
-exec ./mb_warband_linux
+./mb_warband_linux &
+APP_PID=$!
+
+set +e
+wait "${APP_PID}"
+RC=$?
+set -e
+exit "${RC}"

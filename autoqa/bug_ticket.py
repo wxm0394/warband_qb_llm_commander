@@ -162,15 +162,16 @@ def synthesize_bug_ticket(
         escalate_reason=escalate_reason,
     )
 
-    # Optional Stage B text-LLM refinement (restricted to title + root_cause_hypothesis)
+    # Optional Stage B text-LLM refinement (restricted to non-empty string title + root_cause_hypothesis)
     if llm_refiner is not None:
         refined = llm_refiner(ticket.model_dump())
-        ticket = ticket.model_copy(
-            update={
-                "title": refined.get("title", ticket.title),
-                "root_cause_hypothesis": refined.get("root_cause_hypothesis", ticket.root_cause_hypothesis),
-            }
-        )
+        if isinstance(refined, dict):
+            payload = ticket.model_dump()
+            for field_name in ("title", "root_cause_hypothesis"):
+                val = refined.get(field_name)
+                if isinstance(val, str) and val.strip():
+                    payload[field_name] = val.strip()
+            ticket = BugTicket.model_validate(payload)
 
     return ticket
 

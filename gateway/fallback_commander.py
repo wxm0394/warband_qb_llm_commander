@@ -51,7 +51,8 @@ def decide_fallback(state: BattleState) -> CommanderDecision:
 
     # Division 2: Skirmishers (screen ahead of line)
     if state.skirm_n == 0 or (state.e_cav_n > 0 and state.e_cav_dist <= 35):
-        d2 = DivisionOrder(cmd=OrderCode.FALL_BACK, x=state.ai_x, y=_clamp(state.ai_y - 10))
+        retreat_y = _clamp(state.ai_y - 10 if dy >= 0 else state.ai_y + 10)
+        d2 = DivisionOrder(cmd=OrderCode.FALL_BACK, x=state.ai_x, y=retreat_y)
     else:
         screen_y = _clamp(state.ai_y + (20 if dy >= 0 else -20))
         d2 = DivisionOrder(cmd=OrderCode.SCREEN, x=state.ai_x, y=screen_y)

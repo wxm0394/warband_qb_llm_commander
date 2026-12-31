@@ -53,9 +53,19 @@ _ILLEGAL_LVALUE_RE = re.compile(
 )
 _AT_SCRIPT_RE = re.compile(r"^At script:\s*(?P<key>[^.\s]+)\.?\s*$")
 _AT_SIMPLE_TRIGGER_RE = re.compile(r"^At Simple trigger no:\s*(?P<key>\d+)\.?\s*$")
-_AT_TRIGGER_RE = re.compile(r"^At Trigger no:\s*(?P<key>\d+)\.?\s*$")
+_AT_TRIGGER_RE = re.compile(
+    r"^At Trigger no:\s*(?P<key>\d+)(?:\s*\(?\s*(?P<phase>conditions?|consequences?)\s*\)?)?\.?\s*$",
+    re.IGNORECASE,
+)
+_AT_MISSION_TEMPLATE_RE = re.compile(
+    r"^At Mission Template\s+(?P<mt>[^\s]+)\s+trigger no:\s*(?P<idx>\d+)(?:\s*\(?\s*(?P<phase>conditions?|consequences?)\s*\)?)?\.?\s*$",
+    re.IGNORECASE,
+)
 _AT_MENU_ITEM_RE = re.compile(r"^At menu_(?P<menu>[^\s]+)\s+Item\s+(?P<item>[^.\s]+)\.?\s*$")
-_AT_DIALOG_RE = re.compile(r"^At dialog(?:\s+state)?:\s*(?P<key>[^.\s]+)\.?\s*$")
+_AT_DIALOG_RE = re.compile(
+    r"^At dialog(?:\s+state)?:\s*(?P<key>[^.\s(]+)(?:\s*\(?\s*(?P<phase>conditions?|consequences?)\s*\)?)?\.?\s*$",
+    re.IGNORECASE,
+)
 _RGL_GET_OBJ_RE = re.compile(r"^RGL ERROR:\s*(?P<msg>get_object failed.*)$", re.IGNORECASE)
 _GLSHADER_ERR_RE = re.compile(r"GLShadersOptimized[^\n]*(?:fopen failed|error|missing)", re.IGNORECASE)
 
@@ -149,13 +159,35 @@ def _collect_statement_list(
     return spans
 
 
+def _collect_list_elts(node: ast.AST) -> list[ast.expr]:
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return list(node.elts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _collect_list_elts(node.left) + _collect_list_elts(node.right)
+    return []
+
+
 def _find_top_level_list(tree: ast.Module, target_name: str) -> ast.List | None:
+    collected: list[ast.expr] = []
+    found = False
     for node in tree.body:
         if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == target_name and isinstance(node.value, ast.List):
-                    return node.value
-    return None
+            if any(isinstance(t, ast.Name) and t.id == target_name for t in node.targets):
+                if isinstance(node.value, (ast.List, ast.Tuple, ast.BinOp)):
+                    collected = _collect_list_elts(node.value)
+                    found = True
+        elif (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == target_name
+            and isinstance(node.op, ast.Add)
+        ):
+            if isinstance(node.value, (ast.List, ast.Tuple, ast.BinOp)):
+                collected.extend(_collect_list_elts(node.value))
+                found = True
+    if not found:
+        return None
+    return ast.List(elts=collected, ctx=ast.Load())
 
 
 def build_sourcemap(module_system_dir: Path, out_path: Path | None = None) -> dict[str, Any]:
@@ -286,6 +318,29 @@ def build_sourcemap(module_system_dir: Path, out_path: Path | None = None) -> di
     return payload
 
 
+def _decode_opcode_name(opcode_id: int, opcodes: dict[int, str]) -> str | None:
+    u32 = opcode_id & 0xFFFFFFFF
+    base_op = u32 & 0x0FFFFFFF
+    base_name = opcodes.get(base_op)
+    if base_name is None:
+        return opcodes.get(opcode_id)
+    prefixes: list[str] = []
+    if u32 & 0x40000000:
+        prefixes.append("this_or_next")
+    if u32 & 0x80000000:
+        prefixes.append("neg")
+    if prefixes:
+        return "|".join([*prefixes, base_name])
+    return base_name
+
+
+def _phase_candidates(base_key: str, phase: str | None) -> list[str]:
+    phase_norm = (phase or "").strip().lower()
+    if phase_norm.startswith("cond"):
+        return [f"{base_key}:cond", f"{base_key}:conseq"]
+    return [f"{base_key}:conseq", f"{base_key}:cond"]
+
+
 def _lookup_span(
     sourcemap: dict[str, Any],
     block_type: str | None,
@@ -354,25 +409,49 @@ def resolve_rgl_log(
 
             block_type: str | None = None
             block_key: str | None = None
+            candidate_keys: list[str] = []
             if i + 1 < len(lines):
                 nxt = lines[i + 1]
                 if m := _AT_SCRIPT_RE.match(nxt):
                     block_type, block_key = "script", m.group("key")
+                    candidate_keys = [block_key]
                     i += 1
                 elif m := _AT_SIMPLE_TRIGGER_RE.match(nxt):
                     block_type, block_key = "simple_trigger", m.group("key")
+                    candidate_keys = [block_key]
                     i += 1
                 elif m := _AT_TRIGGER_RE.match(nxt):
-                    block_type, block_key = "trigger", f"{m.group('key')}:conseq"
+                    block_type = "trigger"
+                    candidate_keys = _phase_candidates(m.group("key"), m.group("phase"))
+                    block_key = candidate_keys[0]
+                    i += 1
+                elif m := _AT_MISSION_TEMPLATE_RE.match(nxt):
+                    block_type = "mission_template"
+                    base_key = f"{m.group('mt')}:{m.group('idx')}"
+                    candidate_keys = _phase_candidates(base_key, m.group("phase"))
+                    block_key = candidate_keys[0]
                     i += 1
                 elif m := _AT_MENU_ITEM_RE.match(nxt):
                     block_type, block_key = "menu_item", f"{m.group('menu')}:{m.group('item')}"
+                    candidate_keys = [block_key]
                     i += 1
                 elif m := _AT_DIALOG_RE.match(nxt):
-                    block_type, block_key = "dialog", m.group("key")
+                    block_type = "dialog"
+                    raw_key = m.group("key")
+                    if raw_key.endswith((":cond", ":conseq")):
+                        candidate_keys = [raw_key]
+                    else:
+                        candidate_keys = _phase_candidates(raw_key, m.group("phase"))
+                    block_key = candidate_keys[0]
                     i += 1
 
-            span = _lookup_span(smap, block_type, block_key, stmt_idx)
+            span: dict[str, Any] | None = None
+            for cand in candidate_keys:
+                found_span = _lookup_span(smap, block_type, cand, stmt_idx)
+                if found_span is not None:
+                    span = found_span
+                    block_key = cand
+                    break
             sig = ("script_error", opcode_id, block_type, block_key, stmt_idx, msg)
             if sig not in seen:
                 seen.add(sig)
@@ -381,7 +460,7 @@ def resolve_rgl_log(
                         kind="script_error",
                         message=msg,
                         opcode_id=opcode_id,
-                        opcode_name=opcodes.get(opcode_id),
+                        opcode_name=_decode_opcode_name(opcode_id, opcodes),
                         block_type=block_type,
                         block_key=block_key,
                         stmt_idx=stmt_idx,

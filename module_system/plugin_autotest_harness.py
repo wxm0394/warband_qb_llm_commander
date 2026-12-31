@@ -165,6 +165,7 @@ scripts = [
             (else_try),
                 (eq, ":cmd_id", AUTOQA_CMD_START_BATTLE),
                 (gt, ":arg0", 0),
+                (set_jump_mission, "mt_lead_charge"),
                 (set_visitor, 0, "trp_player"),
                 (try_begin),
                     (gt, ":arg1", 0),
@@ -181,6 +182,7 @@ scripts = [
                 (rest_for_hours, 0, 1, 0),
                 (assign, "$g_autoqa_ready_quicksave", 1),
                 (call_script, "script_autoqa_send_heartbeat", AUTOQA_STATE_READY_SAVE, 1),
+                (assign, ":has_more", 0),
             (else_try),
                 (eq, ":cmd_id", AUTOQA_CMD_FINISH_MISSION),
                 (finish_mission, 0),
@@ -188,6 +190,7 @@ scripts = [
                 (eq, ":cmd_id", AUTOQA_CMD_STUDIO_CAPTURE),
                 (call_script, "script_autoqa_set_studio_camera", ":arg0"),
                 (call_script, "script_autoqa_send_heartbeat", AUTOQA_STATE_STUDIO, 0),
+                (assign, ":has_more", 0),
             (else_try),
                 (eq, ":cmd_id", AUTOQA_CMD_ENTER_STUDIO),
                 (gt, ":arg0", 0),
@@ -214,7 +217,7 @@ simple_triggers = [
     (
         AUTOQA_HEARTBEAT_INTERVAL_H,
         [
-            (eq, "$g_autoqa_enabled", 1),
+            (neq, "$g_autoqa_disabled", 1),
             (call_script, "script_autoqa_send_heartbeat", AUTOQA_STATE_OVERWORLD, 0),
         ],
     ),
@@ -223,7 +226,7 @@ simple_triggers = [
 # Clean 4-view asset studio mission template (Section 6.2)
 mission_templates = [
     (
-        "mt_autotest_studio",
+        "autotest_studio",
         0,
         -1,
         "AutoQA Asset Studio",
@@ -232,7 +235,7 @@ mission_templates = [
         ],
         [
             (
-                ti_before_mission_start,
+                ti_after_mission_start,
                 0,
                 0,
                 [],
@@ -245,7 +248,7 @@ mission_templates = [
                 0,
                 0,
                 [
-                    (eq, "$g_autoqa_enabled", 1),
+                    (neq, "$g_autoqa_disabled", 1),
                 ],
                 [
                     (call_script, "script_autoqa_send_heartbeat", AUTOQA_STATE_STUDIO, 0),
@@ -276,8 +279,8 @@ def _build_autoqa_url_prefix(existing_body):
             (call_script, "script_autoqa_execute_command"),
     ]
     if existing_body:
-        return prefix + [(else_try)] + list(existing_body) + [(try_end)]
-    return prefix + [(try_end)]
+        return prefix + [(else_try,)] + list(existing_body) + [(try_end,)]
+    return prefix + [(try_end,)]
 
 
 def _build_mission_watchdog_triggers():
@@ -297,7 +300,7 @@ def _build_mission_watchdog_triggers():
             0,
             0,
             [
-                (eq, "$g_autoqa_enabled", 1),
+                (neq, "$g_autoqa_disabled", 1),
             ],
             [
                 (val_add, "$g_autoqa_mission_elapsed", 5),
@@ -324,7 +327,7 @@ def _inject_mission_watchdogs(glob):
     mt_list = glob.get("mission_templates", [])
     injected = _build_mission_watchdog_triggers()
     for idx, mt in enumerate(mt_list):
-        if mt[0] == "mt_autotest_studio":
+        if mt[0] in ("autotest_studio", "mt_autotest_studio"):
             continue
         triggers = list(mt[5])
         triggers.extend(injected)
