@@ -595,3 +595,71 @@ def test_runner_default_native_linux_save_dir_and_env_override(tmp_path: Path, m
     assert env_cfg.save_dir == custom_save_dir
     env_sup = WarbandProcessSupervisor(env_cfg)
     assert env_sup.rotator.save_dir == custom_save_dir
+
+
+def test_compose_stress_profile_isolation_and_preflight_ephemeral_port() -> None:
+    compose = (REPO_ROOT / "docker-compose.autoqa.yml").read_text(encoding="utf-8")
+    assert 'profiles: ["stress"]' in compose
+    assert 'profiles: ["gpu-studio"]' in compose
+
+    preflight = (REPO_ROOT / "scripts" / "preflight_gpu_host.sh").read_text(encoding="utf-8")
+    assert "PREFLIGHT_IPC_PORT" in preflight
+    assert 'AUTOQA_IPC_PORT="${PREFLIGHT_IPC_PORT}"' in preflight
+
+
+def test_runner_forwards_sigterm_to_child_process(tmp_path: Path, monkeypatch) -> None:
+    import signal
+    from autoqa.runner import SupervisorConfig, WarbandProcessSupervisor
+
+    cfg = SupervisorConfig(
+        warband_dir=tmp_path,
+        module_name="Native",
+        warband_home=tmp_path / "home",
+        artifacts_dir=tmp_path / "artifacts",
+        poll_interval_s=0.01,
+    )
+    sup = WarbandProcessSupervisor(cfg)
+
+    terminated = []
+    handlers: dict[int, object] = {}
+
+    class FakeProc:
+        pid = 9999
+        returncode = 0
+
+        def __init__(self) -> None:
+            self._alive = True
+
+        def poll(self):
+            return None if self._alive else self.returncode
+
+        def terminate(self) -> None:
+            terminated.append(True)
+            self._alive = False
+
+        def wait(self, timeout=None) -> int:
+            self._alive = False
+            return 0
+
+        def kill(self) -> None:
+            self._alive = False
+
+    def fake_signal(sig, handler):
+        prev = handlers.get(sig)
+        handlers[sig] = handler
+        return prev
+
+    monkeypatch.setattr("autoqa.runner.signal.signal", fake_signal)
+    monkeypatch.setattr("autoqa.runner.subprocess.Popen", lambda *_a, **_kw: FakeProc())
+    monkeypatch.setattr(sup, "fetch_ipc_status", lambda client=None: None)
+
+    def trigger_sigterm_on_poll(*_a, **_kw):
+        cb = handlers[signal.SIGTERM]
+        assert callable(cb)
+        cb(signal.SIGTERM, None)
+        return {"action": "CONTINUE", "day": 0, "vm_size_gib": 0.5}
+
+    monkeypatch.setattr(sup, "poll_once", trigger_sigterm_on_poll)
+    rc = sup.run_forever()
+    assert rc == 0
+    assert terminated == [True]

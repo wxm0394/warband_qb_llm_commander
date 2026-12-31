@@ -246,31 +246,59 @@ class WarbandProcessSupervisor:
     def run_forever(self) -> int:
         cmd = build_launch_command(self.cfg)
         restarts = 0
-        with httpx.Client(timeout=2.0) as client:
-            while restarts <= self.cfg.max_restarts:
-                self._started_at = self.clock_fn()
-                self.watchdog.record_heartbeat(self._last_seen_day)
-                proc = subprocess.Popen(cmd, cwd=str(self.cfg.warband_dir))
-                forced_restart = False
-                while proc.poll() is None:
-                    status = self.fetch_ipc_status(client=client)
-                    outcome = self.poll_once(
-                        pid=proc.pid,
-                        ipc_status=status,
-                        capture_fn=self._capture_screen_png,
-                    )
-                    if outcome["action"] in ("CIRCUIT_RESTART", "WATCHDOG_ABORT"):
-                        forced_restart = True
-                        try:
-                            proc.wait(timeout=10.0)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                        break
-                    time.sleep(self.cfg.poll_interval_s)
+        stop_requested = False
+        active_proc: subprocess.Popen[bytes] | None = None
 
-                if not forced_restart and proc.returncode == 0:
-                    return 0
-                restarts += 1
+        def _handle_stop(signum: int, _frame: Any) -> None:
+            nonlocal stop_requested
+            stop_requested = True
+            logger.info("Supervisor received signal %s; forwarding SIGTERM to child process.", signum)
+            if active_proc is not None and active_proc.poll() is None:
+                try:
+                    active_proc.terminate()
+                except ProcessLookupError:
+                    pass
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
+        prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
+        try:
+            with httpx.Client(timeout=2.0) as client:
+                while not stop_requested and restarts <= self.cfg.max_restarts:
+                    self._started_at = self.clock_fn()
+                    self.watchdog.record_heartbeat(self._last_seen_day)
+                    active_proc = subprocess.Popen(cmd, cwd=str(self.cfg.warband_dir))
+                    forced_restart = False
+                    while active_proc.poll() is None:
+                        if stop_requested:
+                            try:
+                                active_proc.terminate()
+                                active_proc.wait(timeout=10.0)
+                            except subprocess.TimeoutExpired:
+                                active_proc.kill()
+                            break
+                        status = self.fetch_ipc_status(client=client)
+                        outcome = self.poll_once(
+                            pid=active_proc.pid,
+                            ipc_status=status,
+                            capture_fn=self._capture_screen_png,
+                        )
+                        if outcome["action"] in ("CIRCUIT_RESTART", "WATCHDOG_ABORT"):
+                            forced_restart = True
+                            try:
+                                active_proc.wait(timeout=10.0)
+                            except subprocess.TimeoutExpired:
+                                active_proc.kill()
+                            break
+                        time.sleep(self.cfg.poll_interval_s)
+
+                    if stop_requested:
+                        return 0
+                    if not forced_restart and active_proc.returncode == 0:
+                        return 0
+                    restarts += 1
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
         return 1
 
 
