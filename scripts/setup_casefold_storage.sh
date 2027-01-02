@@ -78,7 +78,7 @@ if [[ "${MODE}" == "zfs" ]]; then
         MOUNTPOINT="$(zfs get -H -o value mountpoint "${DATASET}")"
     fi
     if [[ -n "${MOD_SRC}" ]]; then
-        run_cmd rsync -a "${MOD_SRC%/}/" "${MOUNTPOINT%/}/"
+        run_cmd rsync -a --exclude=".git" "${MOD_SRC%/}/" "${MOUNTPOINT%/}/"
     fi
     run_cmd zfs snapshot "${BASE_SNAP}"
     run_cmd zfs clone "${BASE_SNAP}" "${CLONE_DS}"
@@ -121,7 +121,7 @@ if [[ "${MODE}" == "ext4-loopback" ]]; then
     run_cmd mkdir -p "${MOD_TARGET}"
     run_cmd chattr +F "${MOD_TARGET}"
     if [[ -n "${MOD_SRC}" ]]; then
-        run_cmd rsync -a "${MOD_SRC%/}/" "${MOD_TARGET}/"
+        run_cmd rsync -a --exclude=".git" "${MOD_SRC%/}/" "${MOD_TARGET}/"
     fi
     echo "[ok] ext4 casefold loopback volume ready (bypasses overlay2). Docker bind mount:"
     echo "  -v ${MOD_TARGET}:/opt/warband/Modules/${MOD_NAME}:rw"

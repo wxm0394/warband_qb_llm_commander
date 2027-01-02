@@ -19,6 +19,14 @@ RUN dpkg --add-architecture i386 \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        libgl1 \
+        libgl1-mesa-dri \
+        libglu1-mesa \
+        libglew2.2 \
+        libcurl3-gnutls \
+        libsdl2-2.0-0 \
+        libasound2 \
+        libopenal1 \
         libc6:i386 \
         libstdc++6:i386 \
         libgl1:i386 \

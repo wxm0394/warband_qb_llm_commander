@@ -663,3 +663,31 @@ def test_runner_forwards_sigterm_to_child_process(tmp_path: Path, monkeypatch) -
     rc = sup.run_forever()
     assert rc == 0
     assert terminated == [True]
+
+
+def test_dual_arch_dockerfiles_egl_fallback_and_script_overrides() -> None:
+    df32 = (REPO_ROOT / "docker" / "warband-32bit" / "Dockerfile").read_text(encoding="utf-8")
+    dfgpu = (REPO_ROOT / "docker" / "warband-gpu-egl" / "Dockerfile").read_text(encoding="utf-8")
+    for df in (df32, dfgpu):
+        assert "libsdl2-2.0-0 \\" in df
+        assert "libsdl2-2.0-0:i386" in df
+        assert "libgl1-mesa-dri \\" in df
+        assert "libgl1-mesa-dri:i386" in df
+    assert "mesa-utils" in dfgpu
+
+    for ep in ("docker/warband-32bit/entrypoint.sh", "docker/warband-gpu-egl/entrypoint.sh"):
+        ep_txt = (REPO_ROOT / ep).read_text(encoding="utf-8")
+        assert "WARBAND_BITS" in ep_txt
+        assert "/usr/lib/x86_64-linux-gnu" in ep_txt
+        assert "/usr/lib/i386-linux-gnu" in ep_txt
+
+    gpu_ep = (REPO_ROOT / "docker" / "warband-gpu-egl" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert 'AUTOQA_USE_VGL="${AUTOQA_USE_VGL:-auto}"' in gpu_ep
+    assert "glxinfo -B" in gpu_ep
+    assert "failed to create dri2 screen" in gpu_ep
+    assert "export LIBGL_ALWAYS_SOFTWARE=1" in gpu_ep
+
+    preflight = (REPO_ROOT / "scripts" / "preflight_gpu_host.sh").read_text(encoding="utf-8")
+    assert "_CLI_WARBAND_BASE_DIR" in preflight
+    storage = (REPO_ROOT / "scripts" / "setup_casefold_storage.sh").read_text(encoding="utf-8")
+    assert '--exclude=".git"' in storage
