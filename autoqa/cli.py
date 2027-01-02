@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .config_gen import SilentLaunchConfig, write_silent_launch_files
 from .sourcemap import build_sourcemap, load_opcode_table, resolve_rgl_log
+from .autoplay_session import AutoplaySessionRunner, SessionRecorder, XdotoolUiDriver
 from .bug_ticket import BugTicket
 from .orchestrator import AgentPatchProposal, AutoQARepairOrchestrator, CodingAgentClient
 from .patch_verifier import SixGatePatchVerifier
@@ -67,6 +68,18 @@ def main(argv: list[str] | None = None) -> int:
     p_rl.add_argument("--agent-api-key", default="")
     p_rl.add_argument("--agent-model", default="gpt-4o-mini")
     p_rl.add_argument("--max-attempts", type=int, default=3)
+
+    # autoplay-session (Unattended UI bootstrap, recording & post-run report/BugTicket)
+    p_ap = sub.add_parser("autoplay-session", help="Run unattended menu bootstrap, telemetry/visual recording, and report synthesis.")
+    p_ap.add_argument("--mod", required=True)
+    p_ap.add_argument("--session-dir", type=Path, required=True)
+    p_ap.add_argument("--ipc-url", default="http://127.0.0.1:8090")
+    p_ap.add_argument("--display", default=":99")
+    p_ap.add_argument("--slot", type=int, default=0)
+    p_ap.add_argument("--rgl-log", type=Path, default=None)
+    p_ap.add_argument("--sourcemap", type=Path, default=None)
+    p_ap.add_argument("--header-operations", type=Path, default=None)
+    p_ap.add_argument("--finalize-only", action="store_true", help="Skip live loop and synthesize session_report.json + bug_ticket.json.")
 
     args = parser.parse_args(argv)
 
@@ -149,6 +162,22 @@ def main(argv: list[str] | None = None) -> int:
         res = orch.run_repair_loop(ticket=ticket, agent_fn=agent_fn, repo_root=args.repo_root)
         print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
         return 0 if res.status == "APPROVED_FOR_PR" else 1
+
+    if args.cmd == "autoplay-session":
+        recorder = SessionRecorder(args.session_dir)
+        if not args.finalize_only:
+            driver = XdotoolUiDriver(display=args.display)
+            runner = AutoplaySessionRunner(ipc_base_url=args.ipc_url, ui_driver=driver, recorder=recorder)
+            runner.bootstrap_to_overworld(slot_index=args.slot)
+            runner.step_once()
+        report, _ticket = recorder.finalize_report(
+            mod_name=args.mod,
+            rgl_log_path=args.rgl_log,
+            sourcemap_path=args.sourcemap,
+            header_operations_path=args.header_operations,
+        )
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        return 0
 
     return 2
 
