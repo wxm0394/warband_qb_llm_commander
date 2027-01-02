@@ -1,6 +1,7 @@
 """Pure Native Linux Mount & Blade: Warband AutoQA package (Stages 1–4)."""
 
 __all__ = [
+    "autoplay_session",
     "bug_ticket",
     "campaign_invariants",
     "config_gen",
