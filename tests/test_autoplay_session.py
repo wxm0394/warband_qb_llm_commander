@@ -127,3 +127,15 @@ def test_cli_autoplay_session_finalize_only(tmp_path: Path, capsys) -> None:
     assert out["mod_name"] == "Native"
     assert out["crash_classification"] == "HEALTHY"
     assert (sess_dir / "session_report.json").is_file()
+
+
+def test_one_click_up_script_help_and_structure() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    up_script = repo_root / "scripts" / "up.sh"
+    assert up_script.is_file()
+    res = subprocess.run(["bash", str(up_script), "--help"], capture_output=True, text=True, check=False)
+    assert res.returncode == 0
+    assert "--mode <gpu-studio|stress|local>" in res.stdout
+    assert "--with-gateway" in res.stdout
+    assert "--with-autoplay" in res.stdout
+    assert "--down" in res.stdout
