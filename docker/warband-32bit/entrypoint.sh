@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pure Native Linux 32-bit mb_warband_linux headless entrypoint.
+# Pure Native Linux (x86_64 + i386) mb_warband_linux headless entrypoint.
 # Discards official mb_warband.sh / start.sh wrappers to avoid LD_LIBRARY_PATH overwrites.
 # Supports immutable read-only /opt/warband_base mount via writable /opt/warband symlink overlay.
 set -euo pipefail
@@ -21,9 +21,6 @@ export WARBAND_DIR
 export WARBAND_MODULE
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-dummy}"
 export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS="${SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS:-0}"
-
-# Explicitly prepend 32-bit library paths instead of overwriting LD_LIBRARY_PATH
-export LD_LIBRARY_PATH="${WARBAND_DIR}:/usr/lib/i386-linux-gnu:${LD_LIBRARY_PATH:-}"
 
 mkdir -p "${WARBAND_HOME}/.mbwarband" "${WARBAND_DIR}"
 
@@ -59,8 +56,25 @@ if [[ -d "${WARBAND_MOD_DIR}" ]]; then
     ln -sfn "${WARBAND_MOD_DIR}" "${WARBAND_DIR}/Modules/${WARBAND_MODULE}"
 fi
 
+WARBAND_BIN="${WARBAND_DIR}/mb_warband_linux"
+if [[ ! -x "${WARBAND_BIN}" ]]; then
+    echo "[entrypoint] ERROR: ${WARBAND_BIN} not found or not executable. Mount GOG DRM-Free Warband 1.174 to ${WARBAND_BASE_DIR}." >&2
+    exit 1
+fi
+
+# Auto-detect ELF bitness (GOG 1.174 Linux binary is 64-bit x86_64; older builds may be 32-bit i386)
+WARBAND_BITS="$(python3 -c 'import sys; d=open(sys.argv[1],"rb").read(5); print(64 if len(d)>=5 and d[4]==2 else 32)' "${WARBAND_BIN}")"
+if [[ "${WARBAND_BITS}" == "64" ]]; then
+    SYS_LIBDIR="/usr/lib/x86_64-linux-gnu"
+else
+    SYS_LIBDIR="/usr/lib/i386-linux-gnu"
+fi
+
+# Explicitly prepend matching-arch library path instead of overwriting LD_LIBRARY_PATH
+export LD_LIBRARY_PATH="${WARBAND_DIR}:${SYS_LIBDIR}:${LD_LIBRARY_PATH:-}"
+
 # Ensure libGLEW.so.1.10 / libGLEW.so.2.1 symlink fallback in writable WARBAND_DIR
-SYS_GLEW="$(ls /usr/lib/i386-linux-gnu/libGLEW.so.* 2>/dev/null | head -n 1 || true)"
+SYS_GLEW="$(ls "${SYS_LIBDIR}"/libGLEW.so.* 2>/dev/null | head -n 1 || true)"
 if [[ -n "${SYS_GLEW}" ]]; then
     for soname in libGLEW.so.1.10 libGLEW.so.2.1; do
         if [[ ! -e "${WARBAND_DIR}/${soname}" ]]; then
@@ -76,22 +90,16 @@ python3 -m autoqa.config_gen \
     --lang "${WARBAND_LANG}" \
     --profile "${WARBAND_PROFILE}"
 
-WARBAND_BIN="${WARBAND_DIR}/mb_warband_linux"
-if [[ ! -x "${WARBAND_BIN}" ]]; then
-    echo "[entrypoint] ERROR: ${WARBAND_BIN} not found or not executable. Mount GOG DRM-Free Warband 1.174 to ${WARBAND_BASE_DIR}." >&2
-    exit 1
-fi
-
-# Deterministic ldd gate: assert zero missing shared objects and zero 64-bit mismatches
+# Deterministic ldd gate: assert zero missing shared objects and zero ELF class mismatches
 LDD_OUT="$(ldd "${WARBAND_BIN}" 2>&1 || true)"
-if grep -qE "not found|wrong ELF class: ELFCLASS64" <<< "${LDD_OUT}"; then
-    echo "[entrypoint] ERROR: 32-bit dynamic library gate failed for ${WARBAND_BIN}:" >&2
+if grep -qE "not found|wrong ELF class: ELFCLASS64|wrong ELF class: ELFCLASS32" <<< "${LDD_OUT}"; then
+    echo "[entrypoint] ERROR: ${WARBAND_BITS}-bit dynamic library gate failed for ${WARBAND_BIN}:" >&2
     echo "${LDD_OUT}" >&2
     exit 2
 fi
 
 if [[ "${CHECK_ONLY}" == "--check-only" ]]; then
-    echo "[entrypoint] OK: 32-bit ldd gate and silent config generation passed."
+    echo "[entrypoint] OK: ${WARBAND_BITS}-bit ldd gate and silent config generation passed."
     exit 0
 fi
 
